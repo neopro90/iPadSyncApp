@@ -1,38 +1,215 @@
 import SwiftUI
+import UIKit
 
 struct PasscodeTierSheetItem: Identifiable {
     let id = UUID()
     let tier: PasscodeTier
 }
 
+enum SettingsAccessLevel {
+    case locked
+    case publicOnly
+    case fullPublicAndPrivate
+}
+
 struct SyncAndSettingsConsoleView: View {
+    @EnvironmentObject private var lockManager: PasscodeLockManager
     @Environment(\.presentationMode) private var presentationMode
 
+    @State private var accessLevel: SettingsAccessLevel = .locked
+
     var body: some View {
-        TabView {
-            SyncPairsView(onClose: {
-                presentationMode.wrappedValue.dismiss()
-            })
-            .tabItem {
-                Label("Đồng bộ", systemImage: "arrow.triangle.2.circlepath.circle.fill")
-            }
+        Group {
+            if accessLevel == .locked {
+                SettingsPasscodeVerificationGateView(
+                    onAuthenticated: { grantedLevel in
+                        accessLevel = grantedLevel
+                    },
+                    onCancel: {
+                        presentationMode.wrappedValue.dismiss()
+                    }
+                )
+            } else {
+                let canSeePrivate = (accessLevel == .fullPublicAndPrivate)
+                TabView {
+                    SyncPairsView(
+                        allowPrivateAccess: canSeePrivate,
+                        onClose: {
+                            presentationMode.wrappedValue.dismiss()
+                        }
+                    )
+                    .tabItem {
+                        Label("Đồng bộ", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                    }
 
-            UnifiedSettingsView(onClose: {
-                presentationMode.wrappedValue.dismiss()
-            })
-            .tabItem {
-                Label("Bảo mật & Update", systemImage: "lock.shield.fill")
-            }
+                    UnifiedSettingsView(
+                        allowPrivateAccess: canSeePrivate,
+                        onClose: {
+                            presentationMode.wrappedValue.dismiss()
+                        }
+                    )
+                    .tabItem {
+                        Label("Bảo mật & Update", systemImage: "lock.shield.fill")
+                    }
 
-            LocalFileBrowserView()
-                .tabItem {
-                    Label("Tệp Công khai", systemImage: "folder.fill")
+                    LocalFileBrowserView()
+                        .tabItem {
+                            Label("Tệp Công khai", systemImage: "folder.fill")
+                        }
+
+                    SyncLogsView()
+                        .tabItem {
+                            Label("Nhật ký", systemImage: "clock.arrow.circlepath")
+                        }
                 }
+            }
+        }
+    }
+}
 
-            SyncLogsView()
-                .tabItem {
-                    Label("Nhật ký", systemImage: "clock.arrow.circlepath")
+struct SettingsPasscodeVerificationGateView: View {
+    @EnvironmentObject private var lockManager: PasscodeLockManager
+
+    let onAuthenticated: (SettingsAccessLevel) -> Void
+    let onCancel: () -> Void
+
+    @State private var enteredPin: String = ""
+    @State private var errorHint: String? = nil
+
+    private var maxPinLength: Int {
+        max(lockManager.pinLength, lockManager.isPrivatePasscodeSet ? lockManager.privatePinLength : lockManager.pinLength)
+    }
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                Color(red: 0.08, green: 0.09, blue: 0.13)
+                    .ignoresSafeArea()
+
+                VStack(spacing: 22) {
+                    Spacer()
+
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 34))
+                        .foregroundColor(.white)
+
+                    Text("Nhập Passcode")
+                        .font(.title3.weight(.medium))
+                        .foregroundColor(.white)
+
+                    HStack(spacing: 16) {
+                        ForEach(0..<maxPinLength, id: \.self) { idx in
+                            Circle()
+                                .fill(idx < enteredPin.count ? Color.white : Color.white.opacity(0.2))
+                                .frame(width: 15, height: 15)
+                                .overlay(Circle().stroke(Color.white.opacity(0.55), lineWidth: 1))
+                        }
+                    }
+                    .padding(.vertical, 6)
+
+                    if let err = errorHint {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundColor(Color(red: 1.0, green: 0.48, blue: 0.48))
+                    } else {
+                        Text(" ")
+                            .font(.footnote)
+                    }
+
+                    VStack(spacing: 14) {
+                        ForEach([[1, 2, 3], [4, 5, 6], [7, 8, 9]], id: \.self) { row in
+                            HStack(spacing: 24) {
+                                ForEach(row, id: \.self) { num in
+                                    Button {
+                                        appendDigit("\(num)")
+                                    } label: {
+                                        Text("\(num)")
+                                            .font(.system(size: 26, weight: .medium, design: .rounded))
+                                            .foregroundColor(.white)
+                                            .frame(width: 70, height: 70)
+                                            .background(Color.white.opacity(0.14))
+                                            .clipShape(Circle())
+                                    }
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 24) {
+                            Color.clear.frame(width: 70, height: 70)
+
+                            Button {
+                                appendDigit("0")
+                            } label: {
+                                Text("0")
+                                    .font(.system(size: 26, weight: .medium, design: .rounded))
+                                    .foregroundColor(.white)
+                                    .frame(width: 70, height: 70)
+                                    .background(Color.white.opacity(0.14))
+                                    .clipShape(Circle())
+                            }
+
+                            Button {
+                                if !enteredPin.isEmpty {
+                                    enteredPin.removeLast()
+                                }
+                            } label: {
+                                Image(systemName: "delete.left.fill")
+                                    .font(.title3)
+                                    .foregroundColor(.white)
+                                    .frame(width: 70, height: 70)
+                            }
+                        }
+                    }
+
+                    Spacer()
                 }
+                .padding()
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Đóng") {
+                        onCancel()
+                    }
+                    .foregroundColor(.white)
+                }
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    private func appendDigit(_ d: String) {
+        guard enteredPin.count < maxPinLength else { return }
+        errorHint = nil
+        enteredPin.append(d)
+
+        // Check exact match immediately when length matches Tier-3 or Tier-2
+        if lockManager.isPrivatePasscodeSet && enteredPin.count == lockManager.privatePinLength {
+            if lockManager.matchesPrivatePasscode(enteredPin) {
+                lockManager.markSuccessfulVerification()
+                onAuthenticated(.fullPublicAndPrivate)
+                return
+            }
+        }
+
+        if enteredPin.count == lockManager.pinLength {
+            if lockManager.matchesAppPasscode(enteredPin) {
+                lockManager.markSuccessfulVerification()
+                let level: SettingsAccessLevel = lockManager.isPrivatePasscodeSet ? .publicOnly : .fullPublicAndPrivate
+                onAuthenticated(level)
+                return
+            }
+        }
+
+        if enteredPin.count == maxPinLength {
+            enteredPin = ""
+            let wiped = lockManager.recordFailedAttemptAndCheckWipe()
+            if wiped {
+                onCancel()
+                return
+            }
+            errorHint = "Passcode không đúng"
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
         }
     }
 }
@@ -43,6 +220,7 @@ struct UnifiedSettingsView: View {
     @EnvironmentObject private var googleAuth: GoogleOAuthService
     @EnvironmentObject private var lockManager: PasscodeLockManager
 
+    var allowPrivateAccess: Bool = true
     var onClose: (() -> Void)? = nil
 
     @State private var changePinTierSheet: PasscodeTierSheetItem? = nil
@@ -57,7 +235,7 @@ struct UnifiedSettingsView: View {
             Form {
                 Section(
                     header: Text("Hệ thống Bảo mật 3 Tầng Passcode"),
-                    footer: Text("• Tầng 1: Passcode khoá màn hình iPad.\n• Tầng 2: Passcode mở ứng dụng iPadSync (xem Thư viện Công khai).\n• Tầng 3: Passcode độc lập giải mã AES-256 cho Tab Thư viện Riêng tư (bắt buộc khác Tầng 2).")
+                    footer: Text("• Tầng 1: Passcode khoá màn hình iPad.\n• Tầng 2: Passcode mở ứng dụng iPadSync (xem Thư viện Công khai).\n• Tầng 3: Passcode độc lập giải mã AES-256 cho Tab Thư viện Riêng tư.\n• Khẩn cấp: Chạm 3 lần liên tiếp vào tên Tab dưới đáy để xoá tức thì toàn bộ dữ liệu và đường dẫn của Tab đó.")
                 ) {
                     Button {
                         changePinTierSheet = PasscodeTierSheetItem(tier: .appEntry)
@@ -73,24 +251,26 @@ struct UnifiedSettingsView: View {
 
                     Toggle("Cho phép dùng \(lockManager.biometricTypeDescription) ở Tầng 2", isOn: $lockManager.biometricsEnabled)
 
-                    Button {
-                        changePinTierSheet = PasscodeTierSheetItem(tier: .privateLibrary)
-                    } label: {
-                        HStack {
-                            Label(
-                                lockManager.isPrivatePasscodeSet
-                                    ? "Tầng 3: Đổi Passcode Thư viện Riêng tư (\(lockManager.privatePinLength) số)"
-                                    : "Tầng 3: Thiết lập Passcode Thư viện Riêng tư",
-                                systemImage: "lock.shield.fill"
-                            )
-                            Spacer()
-                            Text(lockManager.isPrivatePasscodeSet ? "Đã mã hoá" : "Chưa đặt")
-                                .font(.caption)
-                                .foregroundColor(lockManager.isPrivatePasscodeSet ? .purple : .orange)
+                    if allowPrivateAccess || !lockManager.isPrivatePasscodeSet {
+                        Button {
+                            changePinTierSheet = PasscodeTierSheetItem(tier: .privateLibrary)
+                        } label: {
+                            HStack {
+                                Label(
+                                    lockManager.isPrivatePasscodeSet
+                                        ? "Tầng 3: Đổi Passcode Thư viện Riêng tư (\(lockManager.privatePinLength) số)"
+                                        : "Tầng 3: Thiết lập Passcode Thư viện Riêng tư",
+                                    systemImage: "lock.shield.fill"
+                                )
+                                Spacer()
+                                Text(lockManager.isPrivatePasscodeSet ? "Đã mã hoá" : "Chưa đặt")
+                                    .font(.caption)
+                                    .foregroundColor(lockManager.isPrivatePasscodeSet ? .purple : .orange)
+                            }
                         }
-                    }
 
-                    Toggle("Tự khoá lại Tab Riêng tư ngay khi chuyển về Tab Công khai", isOn: $lockManager.autoLockPrivateOnTabSwitch)
+                        Toggle("Tự khoá lại Tab Riêng tư ngay khi chuyển về Tab Công khai", isOn: $lockManager.autoLockPrivateOnTabSwitch)
+                    }
 
                     Button {
                         onClose?()

@@ -64,6 +64,25 @@ actor VaultThumbnailCache {
         privateMemoryCache.removeAllObjects()
     }
 
+    func purgePublicMemoryCache() {
+        publicMemoryCache.removeAllObjects()
+    }
+
+    func invalidateThumbnail(for item: VaultMediaItem) {
+        let prefix = "\(item.storageKey)_"
+        // Clear memory caches & remove matching disk cache if public
+        if item.isPrivateVault {
+            privateMemoryCache.removeAllObjects()
+        } else {
+            publicMemoryCache.removeAllObjects()
+            let cacheKey = "\(prefix)\(Int(item.modifiedDate.timeIntervalSince1970))"
+            let diskURL = diskCacheURL(for: cacheKey)
+            if FileManager.default.fileExists(atPath: diskURL.path) {
+                try? FileManager.default.removeItem(at: diskURL)
+            }
+        }
+    }
+
     func thumbnail(for item: VaultMediaItem, maxPixelSize: CGFloat = 380) async -> UIImage? {
         let cacheKey = "\(item.storageKey)_\(Int(item.modifiedDate.timeIntervalSince1970))"
 
@@ -400,6 +419,34 @@ final class MediaGalleryIndexer: ObservableObject {
         rawPrivateItems.removeAll { keysToRemove.contains($0.storageKey) }
         rebuildCollections(rawPublic: rawPublicItems, rawPrivate: rawPrivateItems)
         StorageQuotaManager.shared.refresh()
+    }
+
+    func clearImmediatelyAndReload(mode: SyncPrivacyMode) {
+        switch mode {
+        case .publicFolder:
+            for item in rawPublicItems { favoriteKeys.remove(item.storageKey) }
+            rawPublicItems.removeAll()
+        case .privateVault:
+            for item in rawPrivateItems { favoriteKeys.remove(item.storageKey) }
+            rawPrivateItems.removeAll()
+        }
+        saveFavorites()
+        rebuildCollections(rawPublic: rawPublicItems, rawPrivate: rawPrivateItems)
+        reloadLibrary()
+    }
+
+    func resetToFactoryDefaults() {
+        rawPublicItems.removeAll()
+        rawPrivateItems.removeAll()
+        publicItems.removeAll()
+        privateItems.removeAll()
+        publicAlbums.removeAll()
+        privateAlbums.removeAll()
+        favoriteKeys.removeAll()
+        Task {
+            await VaultThumbnailCache.shared.purgePrivateMemoryCache()
+            await VaultThumbnailCache.shared.purgePublicMemoryCache()
+        }
     }
 
     private func favoritesFileURL() -> URL? {

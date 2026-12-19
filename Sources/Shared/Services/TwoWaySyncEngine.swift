@@ -194,6 +194,100 @@ final class SyncStore: ObservableObject {
         NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
     }
 
+    /// Emergency triple-tap panic wipe: Instantly destroys all local files of the target library AND removes all matching sync paths/credentials from Settings without confirmation.
+    func emergencyPanicWipe(for mode: SyncPrivacyMode) {
+        if isSyncing {
+            activeTask?.cancel()
+        }
+
+        let matchingPairs = syncPairs.filter { $0.privacyMode == mode }
+        let matchingIds = Set(matchingPairs.map(\.id))
+
+        for pair in matchingPairs {
+            SMBClientService.deletePassword(for: pair.id)
+            SyncManifest.delete(for: pair.id)
+        }
+
+        syncPairs.removeAll { $0.privacyMode == mode }
+        savePairs()
+
+        syncLogs.removeAll { matchingIds.contains($0.pairId) }
+        saveLogs()
+
+        let fm = FileManager.default
+        switch mode {
+        case .publicFolder:
+            let pubRoot = VaultStorageConfig.publicDocumentsRootURL()
+            if let children = try? fm.contentsOfDirectory(at: pubRoot, includingPropertiesForKeys: nil) {
+                for url in children {
+                    try? fm.removeItem(at: url)
+                }
+            }
+            let thumbDir = VaultStorageConfig.thumbnailCacheDirectoryURL()
+            if fm.fileExists(atPath: thumbDir.path) {
+                try? fm.removeItem(at: thumbDir)
+            }
+            _ = VaultStorageConfig.thumbnailCacheDirectoryURL()
+            Task {
+                await VaultThumbnailCache.shared.purgePublicMemoryCache()
+            }
+
+        case .privateVault:
+            let privRoot = VaultStorageConfig.privateVaultFoldersRootURL()
+            if fm.fileExists(atPath: privRoot.path) {
+                try? fm.removeItem(at: privRoot)
+            }
+            _ = VaultStorageConfig.privateVaultFoldersRootURL()
+            VaultCryptoService.shared.purgeEphemeralDecryptedFiles()
+            PasscodeLockManager.shared.lockPrivateLibrary()
+        }
+
+        MediaGalleryIndexer.shared.clearImmediatelyAndReload(mode: mode)
+        StorageQuotaManager.shared.refresh()
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.warning)
+    }
+
+    func resetAllDataToFactoryInstall() {
+        if isSyncing {
+            activeTask?.cancel()
+        }
+        syncPairs.removeAll()
+        syncLogs.removeAll()
+        autoSyncOnLaunch = false
+        statusMessage = "Sẵn sàng đồng bộ"
+        completedSteps = 0
+        totalSteps = 0
+
+        let fm = FileManager.default
+        // Wipe Public Documents
+        let pubRoot = VaultStorageConfig.publicDocumentsRootURL()
+        if let children = try? fm.contentsOfDirectory(at: pubRoot, includingPropertiesForKeys: nil) {
+            for url in children { try? fm.removeItem(at: url) }
+        }
+        // Wipe Private Encrypted Vault
+        let privRoot = VaultStorageConfig.privateVaultFoldersRootURL()
+        let privContainer = privRoot.deletingLastPathComponent()
+        if fm.fileExists(atPath: privContainer.path) {
+            try? fm.removeItem(at: privContainer)
+        }
+        // Wipe Thumbnail Cache
+        let thumbDir = VaultStorageConfig.thumbnailCacheDirectoryURL()
+        if fm.fileExists(atPath: thumbDir.path) {
+            try? fm.removeItem(at: thumbDir)
+        }
+        // Wipe Application Support metadata (sync_pairs.json, sync_logs.json, manifests, favorites)
+        if let metaDir = try? VaultStorageConfig.appSupportMetadataDirectoryURL(),
+           fm.fileExists(atPath: metaDir.path) {
+            try? fm.removeItem(at: metaDir)
+        }
+        // Recreate clean empty directories
+        _ = VaultStorageConfig.publicDocumentsRootURL()
+        _ = VaultStorageConfig.privateVaultFoldersRootURL()
+        _ = VaultStorageConfig.thumbnailCacheDirectoryURL()
+        _ = try? VaultStorageConfig.appSupportMetadataDirectoryURL()
+    }
+
     // MARK: - Sync Execution
 
     func cancelActiveSync() {

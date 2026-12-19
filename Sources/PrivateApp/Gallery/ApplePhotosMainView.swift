@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum GalleryVaultTab: String, Hashable {
     case publicTab
@@ -27,54 +28,63 @@ struct ApplePhotosMainView: View {
     @State private var activeVaultTab: GalleryVaultTab = .publicTab
     @State private var showSyncSettingsModal: Bool = false
 
-    var body: some View {
-        TabView(selection: $activeVaultTab) {
-            // TAB 1: PUBLIC LIBRARY & ALBUMS
-            SingleVaultGalleryPaneView(
-                isPrivateVaultPane: false,
-                onOpenSettings: { showSyncSettingsModal = true }
-            )
-            .tabItem {
-                Label("Thư viện Công khai", systemImage: "photo.on.rectangle")
-            }
-            .tag(GalleryVaultTab.publicTab)
+    // Triple-tap emergency panic wipe trackers (3 taps within 0.85s window)
+    @State private var publicTabTapTimes: [Date] = []
+    @State private var privateTabTapTimes: [Date] = []
 
-            // TAB 2: PRIVATE ENCRYPTED LIBRARY & ALBUMS (Protected by Tier-3 Passcode)
-            Group {
-                if lockManager.isPrivatePasscodeSet && lockManager.isPrivateLibraryUnlocked {
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                switch activeVaultTab {
+                case .publicTab:
                     SingleVaultGalleryPaneView(
-                        isPrivateVaultPane: true,
+                        isPrivateVaultPane: false,
                         onOpenSettings: { showSyncSettingsModal = true }
                     )
-                } else {
-                    ZStack(alignment: .topTrailing) {
+
+                case .privateTab:
+                    if lockManager.isPrivatePasscodeSet && lockManager.isPrivateLibraryUnlocked {
+                        SingleVaultGalleryPaneView(
+                            isPrivateVaultPane: true,
+                            onOpenSettings: { showSyncSettingsModal = true }
+                        )
+                    } else {
+                        // STRICT SECURITY: No gear/settings button on locked or unconfigured Passcode screen!
                         PasscodeGateView(tier: .privateLibrary)
                             .environmentObject(lockManager)
-
-                        Button {
-                            showSyncSettingsModal = true
-                        } label: {
-                            Image(systemName: "gearshape.fill")
-                                .font(.body)
-                                .foregroundColor(.white.opacity(0.85))
-                                .padding(12)
-                                .background(Color.white.opacity(0.15))
-                                .clipShape(Circle())
-                        }
-                        .padding(.top, 14)
-                        .padding(.trailing, 18)
                     }
                 }
             }
-            .tabItem {
-                Label("Thư viện Riêng tư", systemImage: "lock.shield.fill")
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // Custom iPadOS Frosted-Glass Bottom Tab Bar with Instant 3-Tap Emergency Panic Wipe
+            Divider()
+            HStack(spacing: 0) {
+                bottomTabButton(
+                    title: "Thư viện Công khai",
+                    systemIcon: "photo.on.rectangle",
+                    isSelected: activeVaultTab == .publicTab,
+                    activeColor: .accentColor
+                ) {
+                    handleTabPress(target: .publicTab)
+                }
+
+                bottomTabButton(
+                    title: "Thư viện Riêng tư",
+                    systemIcon: "lock.shield.fill",
+                    isSelected: activeVaultTab == .privateTab,
+                    activeColor: .purple
+                ) {
+                    handleTabPress(target: .privateTab)
+                }
             }
-            .tag(GalleryVaultTab.privateTab)
+            .padding(.top, 6)
+            .padding(.bottom, 8)
+            .background(.ultraThinMaterial)
         }
-        .onChange(of: activeVaultTab) { newTab in
-            if newTab == .publicTab && lockManager.autoLockPrivateOnTabSwitch {
-                lockManager.lockPrivateLibrary()
-            }
+        .onChange(of: lockManager.factoryResetGeneration) { _ in
+            showSyncSettingsModal = false
+            activeVaultTab = .publicTab
         }
         .sheet(isPresented: $showSyncSettingsModal) {
             SyncAndSettingsConsoleView()
@@ -83,6 +93,63 @@ struct ApplePhotosMainView: View {
                 .environmentObject(lockManager)
                 .environmentObject(StorageQuotaManager.shared)
                 .environmentObject(GoogleOAuthService.shared)
+        }
+    }
+
+    private func bottomTabButton(
+        title: String,
+        systemIcon: String,
+        isSelected: Bool,
+        activeColor: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: systemIcon)
+                    .font(.system(size: 20, weight: isSelected ? .semibold : .regular))
+                Text(title)
+                    .font(.caption2.weight(isSelected ? .semibold : .regular))
+            }
+            .foregroundColor(isSelected ? activeColor : .secondary)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func handleTabPress(target: GalleryVaultTab) {
+        let now = Date()
+        let windowSeconds: TimeInterval = 0.85
+
+        switch target {
+        case .publicTab:
+            if activeVaultTab != .publicTab {
+                activeVaultTab = .publicTab
+                if lockManager.autoLockPrivateOnTabSwitch {
+                    lockManager.lockPrivateLibrary()
+                }
+            }
+            privateTabTapTimes.removeAll()
+            publicTabTapTimes = publicTabTapTimes.filter { now.timeIntervalSince($0) <= windowSeconds }
+            publicTabTapTimes.append(now)
+
+            if publicTabTapTimes.count >= 3 {
+                publicTabTapTimes.removeAll()
+                syncStore.emergencyPanicWipe(for: .publicFolder)
+            }
+
+        case .privateTab:
+            if activeVaultTab != .privateTab {
+                activeVaultTab = .privateTab
+            }
+            publicTabTapTimes.removeAll()
+            privateTabTapTimes = privateTabTapTimes.filter { now.timeIntervalSince($0) <= windowSeconds }
+            privateTabTapTimes.append(now)
+
+            if privateTabTapTimes.count >= 3 {
+                privateTabTapTimes.removeAll()
+                syncStore.emergencyPanicWipe(for: .privateVault)
+            }
         }
     }
 }
@@ -205,8 +272,6 @@ struct SingleVaultGalleryPaneView: View {
                         isSelectionMode: isSelectionMode,
                         selectedKeys: $selectedKeys,
                         emptyTitle: emptyStateTitle,
-                        emptySubtitle: emptyStateSubtitle,
-                        onOpenSettings: onOpenSettings,
                         onTapItem: { tappedList, idx in
                             viewerPayload = FullScreenViewerPayload(items: tappedList, startIndex: idx)
                         }
@@ -309,7 +374,7 @@ struct SingleVaultGalleryPaneView: View {
                         .font(.subheadline.weight(.medium))
                     }
 
-                    // Small corner Settings gear icon
+                    // Small corner Settings gear icon (ONLY visible inside unlocked gallery, and gated by Passcode!)
                     Button(action: onOpenSettings) {
                         Image(systemName: "gearshape.fill")
                             .font(.subheadline)
@@ -341,38 +406,22 @@ struct SingleVaultGalleryPaneView: View {
         if primarySection == .favorites {
             return "Chưa có mục Yêu thích"
         }
-        return isPrivateVaultPane ? "Thư viện Riêng tư đang trống" : "Thư viện Công khai đang trống"
-    }
-
-    private var emptyStateSubtitle: String {
-        if isPrivateVaultPane {
-            return "Bấm nút ⚙️ nhỏ ở góc trên bên phải -> thêm thư mục đồng bộ và tích chọn '2. Riêng tư (Mã hoá AES-256)'."
-        } else {
-            return "Bấm nút ⚙️ nhỏ ở góc trên bên phải -> thêm thư mục đồng bộ và tích chọn '1. Công khai'."
-        }
+        return "Thư viện đang trống"
     }
 
     private var albumsGridView: some View {
         ScrollView {
             if paneAlbums.isEmpty {
-                VStack(spacing: 14) {
-                    Image(systemName: isPrivateVaultPane ? "lock.rectangle.stack.fill" : "rectangle.stack.badge.plus")
-                        .font(.system(size: 48))
+                VStack(spacing: 12) {
+                    Image(systemName: "rectangle.stack")
+                        .font(.system(size: 46))
+                        .foregroundColor(.secondary.opacity(0.6))
+                    Text("Chưa có Album")
+                        .font(.headline)
                         .foregroundColor(.secondary)
-                    Text(isPrivateVaultPane ? "Chưa có Album Riêng tư nào" : "Chưa có Album Công khai nào")
-                        .font(.title3.weight(.semibold))
-                    Text(emptyStateSubtitle)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 36)
-                    Button(action: onOpenSettings) {
-                        Label("Mở Cài đặt Đồng bộ (⚙️)", systemImage: "gearshape.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.top, 90)
+                .padding(.top, 120)
             } else {
                 let cols = [GridItem(.adaptive(minimum: 175, maximum: 230), spacing: 18)]
                 LazyVGrid(columns: cols, spacing: 20) {
@@ -436,8 +485,6 @@ struct PhotoGridContentView: View {
     let isSelectionMode: Bool
     @Binding var selectedKeys: Set<String>
     let emptyTitle: String
-    let emptySubtitle: String
-    let onOpenSettings: (() -> Void)?
     let onTapItem: ([VaultMediaItem], Int) -> Void
 
     private var gridColumns: [GridItem] {
@@ -447,28 +494,16 @@ struct PhotoGridContentView: View {
     var body: some View {
         ScrollView {
             if items.isEmpty {
-                VStack(spacing: 14) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 50))
-                        .foregroundColor(.secondary)
+                VStack(spacing: 12) {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 46))
+                        .foregroundColor(.secondary.opacity(0.6))
                     Text(emptyTitle)
-                        .font(.title3.weight(.semibold))
-                    Text(emptySubtitle)
-                        .font(.subheadline)
+                        .font(.headline)
                         .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 40)
-
-                    if let onOpenSettings = onOpenSettings {
-                        Button(action: onOpenSettings) {
-                            Label("Cấu hình Đồng bộ (⚙️)", systemImage: "gearshape.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .padding(.top, 4)
-                    }
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.top, 90)
+                .padding(.top, 120)
             } else {
                 LazyVGrid(columns: gridColumns, spacing: 2) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
@@ -542,9 +577,7 @@ struct AlbumDetailGridView: View {
                 columnCount: columnCount,
                 isSelectionMode: isSelectionMode,
                 selectedKeys: $selectedKeys,
-                emptyTitle: "Album trống",
-                emptySubtitle: "Không còn ảnh hoặc video trong Album này.",
-                onOpenSettings: nil,
+                emptyTitle: "Thư viện đang trống",
                 onTapItem: { list, idx in
                     viewerPayload = FullScreenViewerPayload(items: list, startIndex: idx)
                 }

@@ -96,6 +96,7 @@ struct MediaThumbnailCellView: View {
 
 struct ZoomableImageScrollView: UIViewRepresentable {
     let mediaItem: VaultMediaItem
+    let reloadToken: UUID
     let onSingleTap: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -128,15 +129,16 @@ struct ZoomableImageScrollView: UIViewRepresentable {
         singleTap.require(toFail: doubleTap)
         scrollView.addGestureRecognizer(singleTap)
 
-        context.coordinator.loadImage(item: mediaItem)
+        context.coordinator.loadImage(item: mediaItem, tokenKey: "\(mediaItem.storageKey)_\(reloadToken.uuidString)")
         return scrollView
     }
 
     func updateUIView(_ scrollView: UIScrollView, context: Context) {
         context.coordinator.onSingleTap = onSingleTap
-        if context.coordinator.loadedKey != mediaItem.storageKey {
+        let combinedKey = "\(mediaItem.storageKey)_\(reloadToken.uuidString)"
+        if context.coordinator.loadedKey != combinedKey {
             scrollView.setZoomScale(1.0, animated: false)
-            context.coordinator.loadImage(item: mediaItem)
+            context.coordinator.loadImage(item: mediaItem, tokenKey: combinedKey)
         }
     }
 
@@ -149,8 +151,8 @@ struct ZoomableImageScrollView: UIViewRepresentable {
             self.onSingleTap = onSingleTap
         }
 
-        func loadImage(item: VaultMediaItem) {
-            loadedKey = item.storageKey
+        func loadImage(item: VaultMediaItem, tokenKey: String) {
+            loadedKey = tokenKey
             Task.detached(priority: .userInitiated) {
                 let img: UIImage?
                 if item.isPrivateVault {
@@ -163,7 +165,7 @@ struct ZoomableImageScrollView: UIViewRepresentable {
                     img = UIImage(contentsOfFile: item.url.path)
                 }
                 await MainActor.run { [weak self] in
-                    guard let self = self, self.loadedKey == item.storageKey else { return }
+                    guard let self = self, self.loadedKey == tokenKey else { return }
                     self.imageView?.image = img
                 }
             }
@@ -267,6 +269,8 @@ struct FullScreenMediaPagerView: View {
     @State private var isSlideshowPlaying: Bool = false
     @State private var showInfoAlert: Bool = false
     @State private var showDeleteConfirm: Bool = false
+    @State private var editingMediaItem: VaultMediaItem? = nil
+    @State private var imageReloadToken: UUID = UUID()
     @State private var shareURLItem: PreviewableFileItem? = nil
     @State private var toastMessage: String? = nil
 
@@ -293,7 +297,7 @@ struct FullScreenMediaPagerView: View {
                                 VaultVideoContainerView(mediaItem: media)
                                     .ignoresSafeArea()
                             } else {
-                                ZoomableImageScrollView(mediaItem: media) {
+                                ZoomableImageScrollView(mediaItem: media, reloadToken: imageReloadToken) {
                                     withAnimation(.easeInOut(duration: 0.2)) {
                                         showChrome.toggle()
                                     }
@@ -342,6 +346,23 @@ struct FullScreenMediaPagerView: View {
                         .cornerRadius(14)
 
                         Spacer()
+
+                        if !active.isVideo {
+                            Button {
+                                isSlideshowPlaying = false
+                                editingMediaItem = active
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "crop.rotate")
+                                    Text("Sửa")
+                                }
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial)
+                                .cornerRadius(18)
+                            }
+                        }
 
                         Button {
                             showInfoAlert = true
@@ -429,6 +450,12 @@ struct FullScreenMediaPagerView: View {
         }
         .sheet(item: $shareURLItem) { item in
             ActivityShareSheet(items: [item.url])
+        }
+        .fullScreenCover(item: $editingMediaItem) { target in
+            PhotoQuickEditorView(mediaItem: target) {
+                imageReloadToken = UUID()
+            }
+            .environmentObject(indexer)
         }
         .alert(isPresented: $showInfoAlert) {
             let active = currentItem

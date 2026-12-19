@@ -4,15 +4,15 @@ import CryptoKit
 import UIKit
 
 enum PasscodeTier: Sendable {
-    /// Tier 2: App Entry Passcode (required upon opening iPadSync; unlocks Public Library & General Settings)
     case appEntry
-    /// Tier 3: Private Library Passcode (independent PIN required to decrypt & view the Private Library tab)
     case privateLibrary
 }
 
 @MainActor
 final class PasscodeLockManager: ObservableObject {
     static let shared = PasscodeLockManager()
+
+    static let maxAllowedFailedAttempts = 10
 
     // Tier 2 (App Entry) Keys
     private static let appHashKey = "vault_passcode_sha256_v2"
@@ -26,21 +26,24 @@ final class PasscodeLockManager: ObservableObject {
     private static let privLengthKey = "tier3_private_library_length_v1"
     private static let autoLockPrivOnTabSwitchKey = "tier3_autolock_on_tab_switch_v1"
 
+    // Persisted brute-force counter across app restarts
+    private static let persistedFailedCountKey = "global_failed_pin_attempts_v1"
+
     // Tier 2 State
     @Published private(set) var isPasscodeSet: Bool = false
     @Published private(set) var isLocked: Bool = true
     @Published private(set) var pinLength: Int = 4
-    @Published private(set) var appFailedAttempts: Int = 0
-    @Published private(set) var appCooldownUntil: Date? = nil
 
     // Tier 3 State (Private Library)
     @Published private(set) var isPrivatePasscodeSet: Bool = false
     @Published private(set) var isPrivateLibraryUnlocked: Bool = false
     @Published private(set) var privatePinLength: Int = 4
-    @Published private(set) var privFailedAttempts: Int = 0
-    @Published private(set) var privCooldownUntil: Date? = nil
 
+    @Published private(set) var totalFailedAttempts: Int = 0
     @Published private(set) var showPrivacyShield: Bool = false
+
+    /// Incremented whenever a 10-attempt self-destruct resets the app, allowing open sheets to dismiss cleanly.
+    @Published private(set) var factoryResetGeneration: Int = 0
 
     @Published var biometricsEnabled: Bool {
         didSet {
@@ -72,6 +75,13 @@ final class PasscodeLockManager: ObservableObject {
 
         let existingPrivHash = KeychainHelper.loadString(forKey: Self.privHashKey)
         self.isPrivatePasscodeSet = (existingPrivHash != nil && !(existingPrivHash?.isEmpty ?? true))
+
+        if let savedFailStr = KeychainHelper.loadString(forKey: Self.persistedFailedCountKey),
+           let savedFail = Int(savedFailStr) {
+            self.totalFailedAttempts = savedFail
+        } else {
+            self.totalFailedAttempts = 0
+        }
 
         self.isLocked = true
         self.isPrivateLibraryUnlocked = false
@@ -122,7 +132,7 @@ final class PasscodeLockManager: ObservableObject {
         }
     }
 
-    // MARK: - Biometrics (Tier 2 App Entry only; Tier 3 enforces dedicated Private Passcode)
+    // MARK: - Biometrics
 
     var biometricTypeDescription: String {
         let ctx = LAContext()
@@ -144,21 +154,7 @@ final class PasscodeLockManager: ObservableObject {
         return ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err)
     }
 
-    // MARK: - Cooldowns
-
-    func isInCooldown(for tier: PasscodeTier) -> Bool {
-        let until = (tier == .appEntry) ? appCooldownUntil : privCooldownUntil
-        guard let until = until else { return false }
-        return Date() < until
-    }
-
-    func remainingCooldownSeconds(for tier: PasscodeTier) -> Int {
-        let until = (tier == .appEntry) ? appCooldownUntil : privCooldownUntil
-        guard let until = until else { return 0 }
-        return max(0, Int(ceil(until.timeIntervalSinceNow)))
-    }
-
-    // MARK: - Locking
+    // MARK: - Locking & Failed Attempt Self-Destruct (10 Wrong Attempts -> Full Factory Wipe)
 
     func lockImmediately() {
         lockPrivateLibrary()
@@ -176,7 +172,60 @@ final class PasscodeLockManager: ObservableObject {
         }
     }
 
-    // MARK: - Tier 2 (App Entry Passcode)
+    private func resetFailedCount() {
+        totalFailedAttempts = 0
+        KeychainHelper.saveString("0", forKey: Self.persistedFailedCountKey)
+    }
+
+    /// Records a failed Passcode attempt anywhere in the app. On the 10th wrong attempt, executes full factory self-destruct!
+    @discardableResult
+    func recordFailedAttemptAndCheckWipe() -> Bool {
+        totalFailedAttempts += 1
+        KeychainHelper.saveString("\(totalFailedAttempts)", forKey: Self.persistedFailedCountKey)
+
+        if totalFailedAttempts >= Self.maxAllowedFailedAttempts {
+            executeFullFactorySelfDestruct()
+            return true
+        }
+        return false
+    }
+
+    func executeFullFactorySelfDestruct() {
+        // 1. Wipe all local Public & Private files, thumbnails, manifests, and sync configurations
+        SyncStore.shared.resetAllDataToFactoryInstall()
+        VaultCryptoService.shared.purgeEphemeralDecryptedFiles()
+
+        // 2. Wipe Google OAuth & all Keychain secrets + rotate AES-256 Master Key (cryptographic shredding)
+        GoogleOAuthService.shared.resetToFactoryDefaults()
+        KeychainHelper.wipeAllStoredItems()
+        VaultCryptoService.shared.destroyAndRotateMasterKey()
+
+        // 3. Clear UserDefaults preferences
+        if let bundleId = Bundle.main.bundleIdentifier {
+            UserDefaults.standard.removePersistentDomain(forName: bundleId)
+            UserDefaults.standard.synchronize()
+        }
+
+        // 4. Clear in-memory media indexer & storage stats
+        MediaGalleryIndexer.shared.resetToFactoryDefaults()
+        StorageQuotaManager.shared.minimumFreeReserveGB = 1.5
+        StorageQuotaManager.shared.refresh()
+
+        // 5. Return app to fresh first-install state
+        self.totalFailedAttempts = 0
+        self.pinLength = 4
+        self.privatePinLength = 4
+        self.biometricsEnabled = true
+        self.autoLockPrivateOnTabSwitch = true
+        self.isPasscodeSet = false
+        self.isPrivatePasscodeSet = false
+        self.isPrivateLibraryUnlocked = false
+        self.isLocked = true
+        self.showPrivacyShield = false
+        self.factoryResetGeneration += 1
+    }
+
+    // MARK: - Tier 2 & Tier 3 Matching
 
     func matchesAppPasscode(_ candidate: String) -> Bool {
         guard let salt = KeychainHelper.loadString(forKey: Self.appSaltKey),
@@ -194,11 +243,10 @@ final class PasscodeLockManager: ObservableObject {
         return Self.computeHash(pin: candidate, salt: salt) == expected
     }
 
-    /// Sets Tier-2 App Entry Passcode. Returns an error message if it collides with Tier-3 Private Passcode.
     @discardableResult
     func setAppPasscode(_ pin: String, length: Int) -> String? {
         if isPrivatePasscodeSet && matchesPrivatePasscode(pin) {
-            return "Passcode mở ứng dụng (Tầng 2) không được trùng với Passcode Thư viện Riêng tư (Tầng 3)."
+            return "Không được trùng Passcode còn lại"
         }
 
         let (salt, digest) = Self.makeSaltedHash(pin: pin)
@@ -208,56 +256,45 @@ final class PasscodeLockManager: ObservableObject {
 
         self.pinLength = length
         self.isPasscodeSet = true
-        self.appFailedAttempts = 0
-        self.appCooldownUntil = nil
+        resetFailedCount()
         self.isLocked = false
         return nil
     }
 
     func verifyAndUnlockApp(pin: String) -> Bool {
-        guard !isInCooldown(for: .appEntry) else { return false }
         if matchesAppPasscode(pin) {
-            appFailedAttempts = 0
-            appCooldownUntil = nil
+            resetFailedCount()
             isLocked = false
             showPrivacyShield = false
             return true
         } else {
-            appFailedAttempts += 1
-            if appFailedAttempts >= 5 {
-                appCooldownUntil = Date().addingTimeInterval(30)
-                appFailedAttempts = 0
-            }
+            recordFailedAttemptAndCheckWipe()
             return false
         }
     }
 
     func unlockAppWithBiometrics() async {
-        guard canUseBiometrics, !isInCooldown(for: .appEntry) else { return }
+        guard canUseBiometrics else { return }
         let ctx = LAContext()
-        ctx.localizedCancelTitle = "Nhập mã PIN"
+        ctx.localizedCancelTitle = "Nhập Passcode"
         do {
             let ok = try await ctx.evaluatePolicy(
                 .deviceOwnerAuthenticationWithBiometrics,
-                localizedReason: "Mở ứng dụng iPadSync (Tầng 2)"
+                localizedReason: "Mở khoá ứng dụng"
             )
             if ok {
-                self.appFailedAttempts = 0
-                self.appCooldownUntil = nil
+                self.resetFailedCount()
                 self.isLocked = false
                 self.showPrivacyShield = false
             }
         } catch {
-            // Fall back to PIN keypad
+            // Fall back to numeric keypad
         }
     }
 
-    // MARK: - Tier 3 (Private Library Passcode)
-
-    /// Sets Tier-3 Private Library Passcode. Must NOT equal Tier-2 App Passcode!
     func setPrivateLibraryPasscode(_ pin: String, length: Int) -> String? {
         if isPasscodeSet && matchesAppPasscode(pin) {
-            return "Passcode Thư viện Riêng tư (Tầng 3) bắt buộc phải KHÁC với Passcode mở ứng dụng (Tầng 2)!"
+            return "Không được trùng Passcode còn lại"
         }
 
         let (salt, digest) = Self.makeSaltedHash(pin: pin)
@@ -267,30 +304,26 @@ final class PasscodeLockManager: ObservableObject {
 
         self.privatePinLength = length
         self.isPrivatePasscodeSet = true
-        self.privFailedAttempts = 0
-        self.privCooldownUntil = nil
+        resetFailedCount()
         self.isPrivateLibraryUnlocked = true
         return nil
     }
 
     func verifyAndUnlockPrivateLibrary(pin: String) -> Bool {
-        guard !isInCooldown(for: .privateLibrary) else { return false }
         if matchesPrivatePasscode(pin) {
-            privFailedAttempts = 0
-            privCooldownUntil = nil
+            resetFailedCount()
             isPrivateLibraryUnlocked = true
             return true
         } else {
-            privFailedAttempts += 1
-            if privFailedAttempts >= 5 {
-                privCooldownUntil = Date().addingTimeInterval(30)
-                privFailedAttempts = 0
-            }
+            recordFailedAttemptAndCheckWipe()
             return false
         }
     }
 
-    // MARK: - Crypto Helpers
+    /// Resets failure counter when a PIN check succeeds in Settings Gate or Change PIN.
+    func markSuccessfulVerification() {
+        resetFailedCount()
+    }
 
     private static func makeSaltedHash(pin: String) -> (salt: String, hash: String) {
         var saltBytes = [UInt8](repeating: 0, count: 16)

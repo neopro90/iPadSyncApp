@@ -74,6 +74,20 @@ enum KeychainHelper {
         removeFallback(forKey: key)
     }
 
+    static func wipeAllStoredItems() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: serviceName
+        ]
+        SecItemDelete(query as CFDictionary)
+        if let url = fallbackFileURL(), FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     // MARK: - Sideload Fallback Store (protected in Application Support)
 
     private static func fallbackFileURL() -> URL? {

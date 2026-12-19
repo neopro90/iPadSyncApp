@@ -94,6 +94,15 @@ final class GoogleOAuthService: NSObject, ObservableObject {
         KeychainHelper.delete(forKey: Self.tokensKey)
     }
 
+    func resetToFactoryDefaults() {
+        tokens = nil
+        clientId = ""
+        clientSecret = ""
+        KeychainHelper.delete(forKey: Self.tokensKey)
+        KeychainHelper.delete(forKey: Self.clientIdKey)
+        KeychainHelper.delete(forKey: Self.clientSecretKey)
+    }
+
     func importManualTokens(accessToken: String, refreshToken: String?) async throws {
         let cleanAccess = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanRefresh = refreshToken?.trimmingCharacters(in: .whitespacesAndNewlines)

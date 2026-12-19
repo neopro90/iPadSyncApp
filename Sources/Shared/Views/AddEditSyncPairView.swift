@@ -7,6 +7,7 @@ struct AddEditSyncPairView: View {
     @Environment(\.presentationMode) private var presentationMode
 
     let existingPair: SyncPair?
+    var allowPrivateOption: Bool = true
 
     @State private var pairId: UUID = UUID()
     @State private var title: String = ""
@@ -44,8 +45,9 @@ struct AddEditSyncPairView: View {
     @State private var alertMessage: String? = nil
     @State private var showAlert: Bool = false
 
-    init(existingPair: SyncPair? = nil) {
+    init(existingPair: SyncPair? = nil, allowPrivateOption: Bool = true) {
         self.existingPair = existingPair
+        self.allowPrivateOption = allowPrivateOption
     }
 
     private var currentSMBConfig: SMBConnectionConfig {
@@ -88,7 +90,7 @@ struct AddEditSyncPairView: View {
                         : "2. Riêng tư: Đồng bộ và MÃ HOÁ AES-256-GCM vào thư mục Riêng tư. Hoàn toàn không hiện ở Tab Công khai hay Ảnh/Tệp của iPad — chỉ mở xem được tại Tab 'Thư viện Riêng tư' bằng Passcode Tầng 3."
                     )
                 ) {
-                    ForEach(SyncPrivacyMode.allCases) { mode in
+                    ForEach(SyncPrivacyMode.allCases.filter { allowPrivateOption || $0 == .publicFolder }) { mode in
                         Button {
                             privacyMode = mode
                         } label: {

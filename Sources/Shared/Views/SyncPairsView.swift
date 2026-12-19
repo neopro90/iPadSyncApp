@@ -4,12 +4,17 @@ struct SyncPairsView: View {
     @EnvironmentObject private var syncStore: SyncStore
     @EnvironmentObject private var quotaManager: StorageQuotaManager
 
+    var allowPrivateAccess: Bool = true
     var onClose: (() -> Void)? = nil
 
     @State private var showAddSheet: Bool = false
     @State private var editingPair: SyncPair? = nil
     @State private var pairPendingDelete: SyncPair? = nil
     @State private var showDeleteDialog: Bool = false
+
+    private var visiblePairs: [SyncPair] {
+        syncStore.syncPairs.filter { allowPrivateAccess || $0.privacyMode == .publicFolder }
+    }
 
     var body: some View {
         NavigationView {
@@ -20,8 +25,8 @@ struct SyncPairsView: View {
                     activeSyncSection
                 }
 
-                Section(header: Text("Danh sách nguồn đồng bộ (\(syncStore.syncPairs.count))")) {
-                    if syncStore.syncPairs.isEmpty {
+                Section(header: Text("Danh sách nguồn đồng bộ (\(visiblePairs.count))")) {
+                    if visiblePairs.isEmpty {
                         VStack(alignment: .center, spacing: 12) {
                             Image(systemName: "arrow.triangle.2.circlepath.icloud")
                                 .font(.system(size: 42))
@@ -43,7 +48,7 @@ struct SyncPairsView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 20)
                     } else {
-                        ForEach(syncStore.syncPairs) { pair in
+                        ForEach(visiblePairs) { pair in
                             syncPairRow(pair)
                         }
                     }
@@ -81,11 +86,11 @@ struct SyncPairsView: View {
                 quotaManager.refresh()
             }
             .sheet(isPresented: $showAddSheet) {
-                AddEditSyncPairView(existingPair: nil)
+                AddEditSyncPairView(existingPair: nil, allowPrivateOption: allowPrivateAccess)
                     .environmentObject(PasscodeLockManager.shared)
             }
             .sheet(item: $editingPair) { pair in
-                AddEditSyncPairView(existingPair: pair)
+                AddEditSyncPairView(existingPair: pair, allowPrivateOption: allowPrivateAccess)
                     .environmentObject(PasscodeLockManager.shared)
             }
             .confirmationDialog(

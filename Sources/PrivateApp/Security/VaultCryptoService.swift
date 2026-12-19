@@ -173,6 +173,63 @@ final class VaultCryptoService: @unchecked Sendable {
         }
     }
 
+    // MARK: - Direct In-RAM Plaintext -> Encrypted Disk Write (Zero plaintext ever hits disk)
+
+    func writeEncryptedData(_ plainData: Data, to destinationURL: URL, preservingModifiedDate: Date? = nil) throws {
+        let fm = FileManager.default
+        let parentDir = destinationURL.deletingLastPathComponent()
+        if !fm.fileExists(atPath: parentDir.path) {
+            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        }
+
+        let tempOutURL = parentDir.appendingPathComponent(".ipadsync_ram_enc_\(UUID().uuidString).tmp")
+        fm.createFile(
+            atPath: tempOutURL.path,
+            contents: nil,
+            attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        )
+        defer {
+            if fm.fileExists(atPath: tempOutURL.path) {
+                try? fm.removeItem(at: tempOutURL)
+            }
+        }
+
+        let writeHandle = try FileHandle(forWritingTo: tempOutURL)
+        defer { try? writeHandle.close() }
+
+        var headerData = Data(Self.magicBytes)
+        var bigSize = UInt64(plainData.count).bigEndian
+        withUnsafeBytes(of: &bigSize) { headerData.append(contentsOf: $0) }
+        try writeHandle.write(contentsOf: headerData)
+
+        let key = masterKey()
+        var offset = 0
+        while offset < plainData.count {
+            let end = min(plainData.count, offset + Self.chunkPlaintextSize)
+            let slice = plainData.subdata(in: offset..<end)
+            let sealed = try AES.GCM.seal(slice, using: key)
+            guard let combined = sealed.combined else {
+                throw VaultCryptoError.sealFailure
+            }
+            var bigChunkLen = UInt32(combined.count).bigEndian
+            var prefix = Data()
+            withUnsafeBytes(of: &bigChunkLen) { prefix.append(contentsOf: $0) }
+            try writeHandle.write(contentsOf: prefix)
+            try writeHandle.write(contentsOf: combined)
+            offset = end
+        }
+
+        try writeHandle.close()
+
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        try fm.moveItem(at: tempOutURL, to: destinationURL)
+
+        let mod = preservingModifiedDate ?? Date()
+        try? fm.setAttributes([.modificationDate: mod], ofItemAtPath: destinationURL.path)
+    }
+
     // MARK: - In-Memory Decryption (Images never touch disk in plaintext!)
 
     func decryptFileToMemory(at fileURL: URL) throws -> Data {
@@ -312,6 +369,15 @@ final class VaultCryptoService: @unchecked Sendable {
         if FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.removeItem(at: dir)
         }
+    }
+
+    /// Cryptographic shredding: destroys the cached AES-256 master key and generates a fresh random key after Keychain wipe.
+    func destroyAndRotateMasterKey() {
+        keyLock.lock()
+        cachedMasterKey = nil
+        keyLock.unlock()
+        KeychainHelper.delete(forKey: Self.masterKeyAccount)
+        _ = masterKey()
     }
 
     /// Encrypts any legacy plaintext files sitting inside PrivateVault/Folders/
