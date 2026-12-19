@@ -42,11 +42,21 @@ struct MediaThumbnailCellView: View {
                         }
                         Spacer()
                         if isSelectionMode {
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                .font(.title3)
-                                .foregroundColor(isSelected ? .accentColor : .white)
-                                .shadow(radius: 2)
-                                .padding(6)
+                            ZStack {
+                                Circle()
+                                    .fill(isSelected ? Color.accentColor : Color.black.opacity(0.32))
+                                    .frame(width: 24, height: 24)
+                                Circle()
+                                    .stroke(Color.white, lineWidth: 1.8)
+                                    .frame(width: 24, height: 24)
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundColor(.white)
+                                }
+                            }
+                            .shadow(color: Color.black.opacity(0.25), radius: 2, x: 0, y: 1)
+                            .padding(6)
                         }
                     }
                     Spacer()

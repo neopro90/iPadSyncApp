@@ -28,59 +28,51 @@ struct ApplePhotosMainView: View {
     @State private var activeVaultTab: GalleryVaultTab = .publicTab
     @State private var showSyncSettingsModal: Bool = false
 
-    // Triple-tap emergency panic wipe trackers (3 taps within 0.85s window)
+    // Multi-tap emergency trackers on Header "Thư viện" / "Riêng tư" buttons
     @State private var publicTabTapTimes: [Date] = []
     @State private var privateTabTapTimes: [Date] = []
 
+    private var isPrivateUnlocked: Bool {
+        lockManager.isPrivatePasscodeSet && lockManager.isPrivateLibraryUnlocked
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
-                switch activeVaultTab {
-                case .publicTab:
+            if activeVaultTab == .publicTab {
+                SingleVaultGalleryPaneView(
+                    isPrivateVaultPane: false,
+                    activeVaultTab: $activeVaultTab,
+                    onHeaderTabTap: handleHeaderTabPress,
+                    onOpenSettings: { showSyncSettingsModal = true }
+                )
+            } else {
+                if isPrivateUnlocked {
                     SingleVaultGalleryPaneView(
-                        isPrivateVaultPane: false,
+                        isPrivateVaultPane: true,
+                        activeVaultTab: $activeVaultTab,
+                        onHeaderTabTap: handleHeaderTabPress,
                         onOpenSettings: { showSyncSettingsModal = true }
                     )
+                } else {
+                    // Locked / Setup screen for "Riêng tư": keep ONLY the top "Thư viện | Riêng tư" header switcher (NO gear button!)
+                    VStack(spacing: 0) {
+                        HStack {
+                            Spacer()
+                            HeaderVaultSwitcherView(
+                                activeTab: activeVaultTab,
+                                onTapTab: handleHeaderTabPress
+                            )
+                            Spacer()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Color(red: 0.08, green: 0.09, blue: 0.13))
 
-                case .privateTab:
-                    if lockManager.isPrivatePasscodeSet && lockManager.isPrivateLibraryUnlocked {
-                        SingleVaultGalleryPaneView(
-                            isPrivateVaultPane: true,
-                            onOpenSettings: { showSyncSettingsModal = true }
-                        )
-                    } else {
-                        // STRICT SECURITY: No gear/settings button on locked or unconfigured Passcode screen!
                         PasscodeGateView(tier: .privateLibrary)
                             .environmentObject(lockManager)
                     }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            // Custom iPadOS Frosted-Glass Bottom Tab Bar with Configurable Multi-Tap Emergency Trigger
-            Divider()
-            HStack(spacing: 0) {
-                bottomTabButton(
-                    title: "Thư viện",
-                    systemIcon: "photo.on.rectangle",
-                    isSelected: activeVaultTab == .publicTab,
-                    activeColor: .accentColor
-                ) {
-                    handleTabPress(target: .publicTab)
-                }
-
-                bottomTabButton(
-                    title: "Riêng tư",
-                    systemIcon: "lock.shield.fill",
-                    isSelected: activeVaultTab == .privateTab,
-                    activeColor: .purple
-                ) {
-                    handleTabPress(target: .privateTab)
-                }
-            }
-            .padding(.top, 6)
-            .padding(.bottom, 8)
-            .background(.ultraThinMaterial)
         }
         .onChange(of: lockManager.factoryResetGeneration) { _ in
             showSyncSettingsModal = false
@@ -96,28 +88,7 @@ struct ApplePhotosMainView: View {
         }
     }
 
-    private func bottomTabButton(
-        title: String,
-        systemIcon: String,
-        isSelected: Bool,
-        activeColor: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: systemIcon)
-                    .font(.system(size: 20, weight: isSelected ? .semibold : .regular))
-                Text(title)
-                    .font(.caption2.weight(isSelected ? .semibold : .regular))
-            }
-            .foregroundColor(isSelected ? activeColor : .secondary)
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func handleTabPress(target: GalleryVaultTab) {
+    private func handleHeaderTabPress(_ target: GalleryVaultTab) {
         let now = Date()
         let windowSeconds: TimeInterval = 1.15
         let requiredTaps = min(5, max(2, lockManager.tabEmergencyTapLimit))
@@ -155,12 +126,61 @@ struct ApplePhotosMainView: View {
     }
 }
 
+/// Top-header segmented switcher for "Thư viện" and "Riêng tư" that registers EVERY consecutive tap reliably.
+struct HeaderVaultSwitcherView: View {
+    let activeTab: GalleryVaultTab
+    let onTapTab: (GalleryVaultTab) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Button {
+                onTapTab(.publicTab)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.caption.weight(.semibold))
+                    Text("Thư viện")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(activeTab == .publicTab ? Color.accentColor : Color.clear)
+                .foregroundColor(activeTab == .publicTab ? .white : .primary)
+                .cornerRadius(7)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                onTapTab(.privateTab)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.caption.weight(.semibold))
+                    Text("Riêng tư")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(activeTab == .privateTab ? Color.purple : Color.clear)
+                .foregroundColor(activeTab == .privateTab ? .white : .primary)
+                .cornerRadius(7)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(3)
+        .background(Color(UIColor.tertiarySystemFill))
+        .cornerRadius(9)
+    }
+}
+
 struct SingleVaultGalleryPaneView: View {
     @EnvironmentObject private var indexer: MediaGalleryIndexer
     @EnvironmentObject private var syncStore: SyncStore
     @EnvironmentObject private var lockManager: PasscodeLockManager
 
     let isPrivateVaultPane: Bool
+    @Binding var activeVaultTab: GalleryVaultTab
+    let onHeaderTabTap: (GalleryVaultTab) -> Void
     let onOpenSettings: () -> Void
 
     @State private var primarySection: PhotosPrimarySection = .library
@@ -173,11 +193,14 @@ struct SingleVaultGalleryPaneView: View {
     @State private var viewerPayload: FullScreenViewerPayload? = nil
     @State private var showBatchDeleteConfirm: Bool = false
 
-    // Covert Search-Bar Password Recovery States
-    @State private var matchedCloakedArchives: [MatchedCloakedArchive] = []
-    @State private var showRestorePrompt: Bool = false
-    @State private var isRestoringArchives: Bool = false
-    @State private var searchProbeTask: Task<Void, Never>? = nil
+    // Covert Search-Bar Indicator & Instant Password Restoration
+    @State private var hasCloakedData: Bool = false
+    @State private var isBusyOverlayMessage: String? = nil
+    @State private var toastMessage: String? = nil
+
+    private var currentMode: SyncPrivacyMode {
+        isPrivateVaultPane ? .privateVault : .publicFolder
+    }
 
     private var paneAllItems: [VaultMediaItem] {
         isPrivateVaultPane ? indexer.privateItems : indexer.publicItems
@@ -210,135 +233,177 @@ struct SingleVaultGalleryPaneView: View {
         }
     }
 
-    private var navTitle: String {
-        if isPrivateVaultPane {
-            return "Riêng tư • \(primarySection.rawValue)"
-        }
-        return primarySection.rawValue
-    }
-
     var body: some View {
         NavigationView {
-            VStack(spacing: 0) {
-                if syncStore.isSyncing {
+            ZStack {
+                VStack(spacing: 0) {
+                    if syncStore.isSyncing {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .scaleEffect(0.8)
+                            Text(syncStore.statusMessage)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Spacer()
+                            if syncStore.totalSteps > 0 {
+                                Text("\(syncStore.completedSteps)/\(syncStore.totalSteps)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                            }
+                            Button("Dừng") {
+                                syncStore.cancelActiveSync()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.red)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                        .background(Color(UIColor.secondarySystemBackground))
+                    }
+
+                    // Custom Search Bar with Subtle Faint-Blue Indicator when Cloaked Archives Exist
                     HStack(spacing: 8) {
-                        ProgressView()
-                            .scaleEffect(0.8)
-                        Text(syncStore.statusMessage)
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                        Spacer()
-                        if syncStore.totalSteps > 0 {
-                            Text("\(syncStore.completedSteps)/\(syncStore.totalSteps)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundColor(.secondary)
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+
+                        TextField("Tìm ảnh, video hoặc Album", text: $searchText)
+                            .font(.subheadline)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                            .submitLabel(.search)
+                            .onSubmit {
+                                attemptInstantSearchPasswordRestore()
+                            }
+
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        Button("Dừng") {
-                            syncStore.cancelActiveSync()
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.red)
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10)
+                                .fill(Color(UIColor.secondarySystemFill))
+                            if hasCloakedData {
+                                // Imperceptible whisper-faint pale blue hue when cloaked archives are hidden
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color(red: 0.42, green: 0.75, blue: 0.98).opacity(0.11))
+                            }
+                        }
+                    )
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 7)
-                    .background(Color(UIColor.secondarySystemBackground))
-                }
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
 
-                // Sub-bar: Thư viện | Album | Yêu thích + Media Filter
-                HStack(spacing: 12) {
-                    Picker("Chế độ xem", selection: $primarySection) {
-                        ForEach(PhotosPrimarySection.allCases) { sec in
-                            Text(sec.rawValue).tag(sec)
-                        }
-                    }
-                    .pickerStyle(SegmentedPickerStyle())
-                    .frame(maxWidth: 330)
-
-                    Spacer()
-
-                    if primarySection != .albums {
-                        Picker("Bộ lọc", selection: $mediaFilter) {
-                            ForEach(GalleryMediaFilter.allCases) { f in
-                                Text(f.rawValue).tag(f)
+                    // Sub-bar: Thư viện | Album | Yêu thích + Media Filter
+                    HStack(spacing: 12) {
+                        Picker("Chế độ xem", selection: $primarySection) {
+                            ForEach(PhotosPrimarySection.allCases) { sec in
+                                Text(sec.rawValue).tag(sec)
                             }
                         }
                         .pickerStyle(SegmentedPickerStyle())
-                        .frame(maxWidth: 230)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(Color(UIColor.systemBackground))
-
-                Divider()
-
-                if primarySection == .albums {
-                    albumsGridView
-                } else {
-                    PhotoGridContentView(
-                        items: filteredLibraryItems,
-                        columnCount: columnCount,
-                        isSelectionMode: isSelectionMode,
-                        selectedKeys: $selectedKeys,
-                        emptyTitle: emptyStateTitle,
-                        onTapItem: { tappedList, idx in
-                            viewerPayload = FullScreenViewerPayload(items: tappedList, startIndex: idx)
-                        }
-                    )
-                }
-
-                if isSelectionMode {
-                    Divider()
-                    HStack {
-                        Button("Chọn tất cả") {
-                            selectedKeys = Set(filteredLibraryItems.map(\.storageKey))
-                        }
-                        .disabled(filteredLibraryItems.isEmpty)
+                        .frame(maxWidth: 330)
 
                         Spacer()
 
-                        Text("Đã chọn \(selectedKeys.count) mục")
-                            .font(.subheadline.weight(.semibold))
-
-                        Spacer()
-
-                        Button(role: .destructive) {
-                            showBatchDeleteConfirm = true
-                        } label: {
-                            Label("Xoá (\(selectedKeys.count))", systemImage: "trash")
-                        }
-                        .disabled(selectedKeys.isEmpty)
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 12)
-                    .background(.ultraThinMaterial)
-                }
-            }
-            .navigationTitle(navTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $searchText, prompt: "Tìm ảnh, video hoặc Album")
-            .onChange(of: searchText) { newQuery in
-                scheduleCovertRecoveryProbe(query: newQuery)
-            }
-            .overlay(
-                Group {
-                    if isRestoringArchives {
-                        ZStack {
-                            Color.black.opacity(0.45).ignoresSafeArea()
-                            VStack(spacing: 12) {
-                                ProgressView()
-                                    .scaleEffect(1.2)
-                                Text("Đang giải mã & khôi phục dữ liệu...")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(.white)
+                        if primarySection != .albums {
+                            Picker("Bộ lọc", selection: $mediaFilter) {
+                                ForEach(GalleryMediaFilter.allCases) { f in
+                                    Text(f.rawValue).tag(f)
+                                }
                             }
-                            .padding(24)
-                            .background(Color(white: 0.15))
-                            .cornerRadius(16)
+                            .pickerStyle(SegmentedPickerStyle())
+                            .frame(maxWidth: 230)
                         }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color(UIColor.systemBackground))
+
+                    Divider()
+
+                    if primarySection == .albums {
+                        albumsGridView
+                    } else {
+                        PhotoGridContentView(
+                            items: filteredLibraryItems,
+                            columnCount: columnCount,
+                            isSelectionMode: $isSelectionMode,
+                            selectedKeys: $selectedKeys,
+                            emptyTitle: emptyStateTitle,
+                            onTapItem: { tappedList, idx in
+                                viewerPayload = FullScreenViewerPayload(items: tappedList, startIndex: idx)
+                            }
+                        )
+                    }
+
+                    if isSelectionMode {
+                        MultiSelectBottomActionBar(
+                            totalAvailableCount: filteredLibraryItems.count,
+                            selectedCount: selectedKeys.count,
+                            onToggleSelectAll: {
+                                if selectedKeys.count == filteredLibraryItems.count {
+                                    selectedKeys.removeAll()
+                                } else {
+                                    selectedKeys = Set(filteredLibraryItems.map(\.storageKey))
+                                }
+                            },
+                            onExportToApplePhotos: {
+                                let targets = paneAllItems.filter { selectedKeys.contains($0.storageKey) }
+                                exportBatchToApplePhotos(targets)
+                            },
+                            onDeleteSelected: {
+                                showBatchDeleteConfirm = true
+                            },
+                            onCancelSelection: {
+                                isSelectionMode = false
+                                selectedKeys.removeAll()
+                            }
+                        )
+                    }
                 }
-            )
+
+                if let toast = toastMessage {
+                    VStack {
+                        Spacer()
+                        Text(toast)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Color.black.opacity(0.78))
+                            .cornerRadius(20)
+                            .padding(.bottom, isSelectionMode ? 70 : 24)
+                    }
+                    .transition(.opacity)
+                }
+
+                if let busyMsg = isBusyOverlayMessage {
+                    ZStack {
+                        Color.black.opacity(0.45).ignoresSafeArea()
+                        VStack(spacing: 12) {
+                            ProgressView()
+                                .scaleEffect(1.2)
+                            Text(busyMsg)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.white)
+                        }
+                        .padding(24)
+                        .background(Color(white: 0.15))
+                        .cornerRadius(16)
+                    }
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarLeading) {
                     Button {
@@ -348,13 +413,8 @@ struct SingleVaultGalleryPaneView: View {
                             lockManager.lockImmediately()
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: isPrivateVaultPane ? "lock.shield.fill" : "lock.fill")
-                            if isPrivateVaultPane {
-                                Text("Khoá Tab")
-                                    .font(.caption.weight(.semibold))
-                            }
-                        }
+                        Image(systemName: isPrivateVaultPane ? "lock.shield.fill" : "lock.fill")
+                            .font(.subheadline)
                     }
 
                     if !syncStore.syncPairs.isEmpty {
@@ -370,6 +430,15 @@ struct SingleVaultGalleryPaneView: View {
                     }
                 }
 
+                // HEADER CENTER: "Thư viện" | "Riêng tư" Switcher (just like v1.0 header style!)
+                ToolbarItem(placement: .principal) {
+                    HeaderVaultSwitcherView(
+                        activeTab: activeVaultTab,
+                        onTapTab: onHeaderTabTap
+                    )
+                }
+
+                // HEADER TRAILING: Grid Menu + Small Gear Settings (NO "Chọn" button!)
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     if primarySection != .albums {
                         Menu {
@@ -395,22 +464,19 @@ struct SingleVaultGalleryPaneView: View {
                             Image(systemName: "square.grid.3x3")
                                 .font(.subheadline)
                         }
-
-                        Button(isSelectionMode ? "Xong" : "Chọn") {
-                            isSelectionMode.toggle()
-                            if !isSelectionMode {
-                                selectedKeys.removeAll()
-                            }
-                        }
-                        .font(.subheadline.weight(.medium))
                     }
 
-                    // Small corner Settings gear icon (ONLY visible inside unlocked gallery, and gated by Passcode!)
                     Button(action: onOpenSettings) {
                         Image(systemName: "gearshape.fill")
                             .font(.subheadline)
                     }
                 }
+            }
+            .onAppear {
+                refreshCloakedIndicator()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .iPadSyncDidFinishRun)) { _ in
+                refreshCloakedIndicator()
             }
             .fullScreenCover(item: $viewerPayload) { payload in
                 FullScreenMediaPagerView(items: payload.items, currentIndex: payload.startIndex)
@@ -429,49 +495,70 @@ struct SingleVaultGalleryPaneView: View {
                 }
                 Button("Huỷ", role: .cancel) {}
             }
-            .alert(isPresented: $showRestorePrompt) {
-                let titles = matchedCloakedArchives.map(\.folderTitle).joined(separator: ", ")
-                return Alert(
-                    title: Text("Khôi phục dữ liệu đã ẩn"),
-                    message: Text("Khớp mật khẩu mã hoá của \(matchedCloakedArchives.count) thư mục (\(titles)). Khôi phục các tệp và cấu hình ngay?"),
-                    primaryButton: .default(Text("Khôi phục")) {
-                        let toRestore = matchedCloakedArchives
-                        matchedCloakedArchives = []
-                        searchText = ""
-                        isRestoringArchives = true
-                        Task {
-                            await CloakedArchiveService.shared.restoreArchives(toRestore)
-                            await MainActor.run {
-                                isRestoringArchives = false
-                            }
-                        }
-                    },
-                    secondaryButton: .cancel(Text("Huỷ")) {
-                        matchedCloakedArchives = []
-                        searchText = ""
-                    }
-                )
-            }
         }
         .navigationViewStyle(StackNavigationViewStyle())
     }
 
-    private func scheduleCovertRecoveryProbe(query: String) {
-        searchProbeTask?.cancel()
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2, !isRestoringArchives, !showRestorePrompt else { return }
-        let mode: SyncPrivacyMode = isPrivateVaultPane ? .privateVault : .publicFolder
-
-        searchProbeTask = Task {
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            if Task.isCancelled { return }
-            let found = await Task.detached(priority: .utility) {
-                CloakedArchiveService.shared.findMatchingArchives(forPassword: trimmed, inMode: mode)
-            }.value
-            if Task.isCancelled || found.isEmpty { return }
+    private func refreshCloakedIndicator() {
+        let mode = currentMode
+        Task.detached(priority: .utility) {
+            let exists = CloakedArchiveService.shared.hasAnyCloakedArchives(inMode: mode)
             await MainActor.run {
-                self.matchedCloakedArchives = found
-                self.showRestorePrompt = true
+                self.hasCloakedData = exists
+            }
+        }
+    }
+
+    private func attemptInstantSearchPasswordRestore() {
+        let candidate = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty, isBusyOverlayMessage == nil else { return }
+        let mode = currentMode
+
+        Task {
+            let matches = await Task.detached(priority: .userInitiated) {
+                CloakedArchiveService.shared.findMatchingArchives(forPassword: candidate, inMode: mode)
+            }.value
+
+            guard !matches.isEmpty else { return }
+
+            await MainActor.run {
+                self.searchText = ""
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                self.isBusyOverlayMessage = "Đang khôi phục dữ liệu..."
+            }
+
+            await CloakedArchiveService.shared.restoreArchives(matches)
+
+            await MainActor.run {
+                self.isBusyOverlayMessage = nil
+                self.refreshCloakedIndicator()
+            }
+        }
+    }
+
+    private func exportBatchToApplePhotos(_ targets: [VaultMediaItem]) {
+        guard !targets.isEmpty else { return }
+        isBusyOverlayMessage = "Đang chuyển sang 'Ảnh' của Apple..."
+        Task {
+            let result = await indexer.exportItemsToApplePhotos(targets)
+            await MainActor.run {
+                self.isBusyOverlayMessage = nil
+                self.isSelectionMode = false
+                self.selectedKeys.removeAll()
+                if result.failed == 0 {
+                    showToast("Đã chuyển \(result.imported) mục vào 'Ảnh' của Apple!")
+                } else {
+                    showToast("Đã chuyển \(result.imported) mục • Lỗi \(result.failed) mục")
+                }
+            }
+        }
+    }
+
+    private func showToast(_ text: String) {
+        toastMessage = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) {
+            if toastMessage == text {
+                toastMessage = nil
             }
         }
     }
@@ -551,12 +638,65 @@ struct SingleVaultGalleryPaneView: View {
     }
 }
 
+struct MultiSelectBottomActionBar: View {
+    let totalAvailableCount: Int
+    let selectedCount: Int
+    let onToggleSelectAll: () -> Void
+    let onExportToApplePhotos: () -> Void
+    let onDeleteSelected: () -> Void
+    let onCancelSelection: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 16) {
+                Button(selectedCount == totalAvailableCount && totalAvailableCount > 0 ? "Bỏ chọn" : "Chọn tất cả") {
+                    onToggleSelectAll()
+                }
+                .font(.subheadline.weight(.medium))
+                .disabled(totalAvailableCount == 0)
+
+                Spacer()
+
+                Button {
+                    onExportToApplePhotos()
+                } label: {
+                    Label("Chuyển đến \"Ảnh\"", systemImage: "photo.on.rectangle.angled")
+                        .font(.subheadline.weight(.medium))
+                }
+                .disabled(selectedCount == 0)
+
+                Spacer()
+
+                Button(role: .destructive) {
+                    onDeleteSelected()
+                } label: {
+                    Label("Xoá (\(selectedCount))", systemImage: "trash")
+                        .font(.subheadline.weight(.medium))
+                }
+                .disabled(selectedCount == 0)
+
+                Button {
+                    onCancelSelection()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(.ultraThinMaterial)
+        }
+    }
+}
+
 struct PhotoGridContentView: View {
     @EnvironmentObject private var indexer: MediaGalleryIndexer
 
     let items: [VaultMediaItem]
     let columnCount: Int
-    let isSelectionMode: Bool
+    @Binding var isSelectionMode: Bool
     @Binding var selectedKeys: Set<String>
     let emptyTitle: String
     let onTapItem: ([VaultMediaItem], Int) -> Void
@@ -599,20 +739,12 @@ struct PhotoGridContentView: View {
                                 onTapItem(items, idx)
                             }
                         }
-                        .contextMenu {
-                            Button {
-                                indexer.toggleFavorite(item)
-                            } label: {
-                                Label(
-                                    indexer.isFavorite(item) ? "Bỏ Yêu thích" : "Yêu thích",
-                                    systemImage: indexer.isFavorite(item) ? "heart.slash" : "heart"
-                                )
+                        .onLongPressGesture(minimumDuration: 0.35) {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            if !isSelectionMode {
+                                isSelectionMode = true
                             }
-                            Button(role: .destructive) {
-                                indexer.deleteItems([item])
-                            } label: {
-                                Label("Xoá khỏi iPad", systemImage: "trash")
-                            }
+                            selectedKeys.insert(item.storageKey)
                         }
                     }
                 }
@@ -638,6 +770,9 @@ struct AlbumDetailGridView: View {
     @State private var isSelectionMode: Bool = false
     @State private var selectedKeys: Set<String> = []
     @State private var viewerPayload: FullScreenViewerPayload? = nil
+    @State private var showDeleteConfirm: Bool = false
+    @State private var isExporting: Bool = false
+    @State private var toastText: String? = nil
 
     private var liveItems: [VaultMediaItem] {
         let pool = album.isPrivate ? indexer.privateAlbums : indexer.publicAlbums
@@ -645,53 +780,105 @@ struct AlbumDetailGridView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            PhotoGridContentView(
-                items: liveItems,
-                columnCount: columnCount,
-                isSelectionMode: isSelectionMode,
-                selectedKeys: $selectedKeys,
-                emptyTitle: "Thư viện đang trống",
-                onTapItem: { list, idx in
-                    viewerPayload = FullScreenViewerPayload(items: list, startIndex: idx)
-                }
-            )
+        ZStack {
+            VStack(spacing: 0) {
+                PhotoGridContentView(
+                    items: liveItems,
+                    columnCount: columnCount,
+                    isSelectionMode: $isSelectionMode,
+                    selectedKeys: $selectedKeys,
+                    emptyTitle: "Thư viện đang trống",
+                    onTapItem: { list, idx in
+                        viewerPayload = FullScreenViewerPayload(items: list, startIndex: idx)
+                    }
+                )
 
-            if isSelectionMode {
-                Divider()
-                HStack {
-                    Button("Chọn tất cả") {
-                        selectedKeys = Set(liveItems.map(\.storageKey))
-                    }
-                    Spacer()
-                    Button(role: .destructive) {
-                        let targets = liveItems.filter { selectedKeys.contains($0.storageKey) }
-                        indexer.deleteItems(targets)
-                        selectedKeys.removeAll()
-                        isSelectionMode = false
-                    } label: {
-                        Label("Xoá (\(selectedKeys.count))", systemImage: "trash")
-                    }
-                    .disabled(selectedKeys.isEmpty)
+                if isSelectionMode {
+                    MultiSelectBottomActionBar(
+                        totalAvailableCount: liveItems.count,
+                        selectedCount: selectedKeys.count,
+                        onToggleSelectAll: {
+                            if selectedKeys.count == liveItems.count {
+                                selectedKeys.removeAll()
+                            } else {
+                                selectedKeys = Set(liveItems.map(\.storageKey))
+                            }
+                        },
+                        onExportToApplePhotos: {
+                            let targets = liveItems.filter { selectedKeys.contains($0.storageKey) }
+                            exportAlbumSelection(targets)
+                        },
+                        onDeleteSelected: {
+                            showDeleteConfirm = true
+                        },
+                        onCancelSelection: {
+                            isSelectionMode = false
+                            selectedKeys.removeAll()
+                        }
+                    )
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-                .background(.ultraThinMaterial)
+            }
+
+            if let toast = toastText {
+                VStack {
+                    Spacer()
+                    Text(toast)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.78))
+                        .cornerRadius(20)
+                        .padding(.bottom, isSelectionMode ? 70 : 24)
+                }
+            }
+
+            if isExporting {
+                ZStack {
+                    Color.black.opacity(0.45).ignoresSafeArea()
+                    ProgressView("Đang chuyển sang 'Ảnh' của Apple...")
+                        .padding(20)
+                        .background(Color(white: 0.15))
+                        .foregroundColor(.white)
+                        .cornerRadius(14)
+                }
             }
         }
         .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button(isSelectionMode ? "Xong" : "Chọn") {
-                    isSelectionMode.toggle()
-                    if !isSelectionMode { selectedKeys.removeAll() }
-                }
-            }
-        }
         .fullScreenCover(item: $viewerPayload) { payload in
             FullScreenMediaPagerView(items: payload.items, currentIndex: payload.startIndex)
                 .environmentObject(indexer)
+        }
+        .confirmationDialog(
+            "Xoá \(selectedKeys.count) mục đã chọn?",
+            isPresented: $showDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Xoá \(selectedKeys.count) mục", role: .destructive) {
+                let targets = liveItems.filter { selectedKeys.contains($0.storageKey) }
+                indexer.deleteItems(targets)
+                selectedKeys.removeAll()
+                isSelectionMode = false
+            }
+            Button("Huỷ", role: .cancel) {}
+        }
+    }
+
+    private func exportAlbumSelection(_ targets: [VaultMediaItem]) {
+        guard !targets.isEmpty else { return }
+        isExporting = true
+        Task {
+            let res = await indexer.exportItemsToApplePhotos(targets)
+            await MainActor.run {
+                self.isExporting = false
+                self.isSelectionMode = false
+                self.selectedKeys.removeAll()
+                self.toastText = "Đã chuyển \(res.imported) mục vào 'Ảnh' của Apple!"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                    self.toastText = nil
+                }
+            }
         }
     }
 }

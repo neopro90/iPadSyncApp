@@ -17,8 +17,6 @@ enum EmergencySecurityAction: String, Codable, CaseIterable, Identifiable, Senda
     }
 }
 
-/// Outer unencrypted header stored on disk for each cloaked folder archive.
-/// Contains NO folder names, NO paths, and NO keys — only random salt, target tab, and AES-GCM sealed payload.
 struct CloakedArchiveEnvelope: Codable, Sendable {
     let archiveId: UUID
     let targetMode: SyncPrivacyMode
@@ -26,7 +24,6 @@ struct CloakedArchiveEnvelope: Codable, Sendable {
     let sealedPayloadBase64: String
 }
 
-/// Inner secret payload encrypted inside `sealedPayloadBase64` using the key derived from the folder's custom password.
 fileprivate struct CloakedSecretPayload: Codable, Sendable {
     let archiveDataKeyBase64: String
     let pair: SyncPair
@@ -54,7 +51,9 @@ final class CloakedArchiveService: @unchecked Sendable {
     private static let chunkLimit = 4 * 1024 * 1024
     private static let archiveCipherLock = NSLock()
 
-    private init() {}
+    private init() {
+        migrateLegacyDotDirectoryIfNeeded()
+    }
 
     // MARK: - Pre-computed Folder Wrapping Key Management (Plaintext password is NEVER stored!)
 
@@ -109,7 +108,7 @@ final class CloakedArchiveService: @unchecked Sendable {
         return hash
     }
 
-    // MARK: - Hidden Cloaked Storage Directory
+    // MARK: - Hidden Cloaked Storage Directory (Non-dot folder name so iOS NSDirectoryEnumerator never skips children!)
 
     static func cloakedRootDirectoryURL() -> URL {
         let appSupport = (try? FileManager.default.url(
@@ -119,7 +118,7 @@ final class CloakedArchiveService: @unchecked Sendable {
             create: true
         )) ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
-        var dir = appSupport.appendingPathComponent(".sys_cache_blobs", isDirectory: true)
+        var dir = appSupport.appendingPathComponent("SysCacheBlobs", isDirectory: true)
         if !FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.createDirectory(
                 at: dir,
@@ -133,6 +132,50 @@ final class CloakedArchiveService: @unchecked Sendable {
         return dir
     }
 
+    private func migrateLegacyDotDirectoryIfNeeded() {
+        guard let appSupport = try? FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: false
+        ) else { return }
+        let legacyDir = appSupport.appendingPathComponent(".sys_cache_blobs", isDirectory: true)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: legacyDir.path) else { return }
+
+        let newRoot = Self.cloakedRootDirectoryURL()
+        if let children = try? fm.contentsOfDirectory(at: legacyDir, includingPropertiesForKeys: nil) {
+            for child in children {
+                let dst = newRoot.appendingPathComponent(child.lastPathComponent)
+                if !fm.fileExists(atPath: dst.path) {
+                    try? fm.moveItem(at: child, to: dst)
+                }
+            }
+        }
+        try? fm.removeItem(at: legacyDir)
+    }
+
+    /// Returns true when at least one cloaked archive exists for the given mode (used for the subtle faint-blue Search Bar indicator).
+    func hasAnyCloakedArchives(inMode mode: SyncPrivacyMode) -> Bool {
+        let root = Self.cloakedRootDirectoryURL()
+        guard let subdirs = try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        ) else {
+            return false
+        }
+        for dir in subdirs {
+            let envURL = dir.appendingPathComponent("envelope.json")
+            if let data = try? Data(contentsOf: envURL),
+               let env = try? JSONDecoder().decode(CloakedArchiveEnvelope.self, from: data),
+               env.targetMode == mode {
+                return true
+            }
+        }
+        return false
+    }
+
     func wipeAllCloakedArchives() {
         let root = Self.cloakedRootDirectoryURL()
         if FileManager.default.fileExists(atPath: root.path) {
@@ -142,13 +185,10 @@ final class CloakedArchiveService: @unchecked Sendable {
 
     // MARK: - Emergency Cloak & Hide Execution
 
-    /// Immediately moves the pair's folder into hidden storage, seals metadata + fresh ArchiveDataKey under the folder's wrapping key,
-    /// deletes the wrapping key from Keychain, and encrypts all files inside the cloaked archive.
     func cloakPairImmediately(_ pair: SyncPair) {
         let fm = FileManager.default
         let sourceFolderURL = pair.localFolderURL
 
-        // Obtain pre-derived wrapping key (if user never set a custom password on a legacy folder, derive an emergency fallback or skip)
         let wrapKeyData: Data
         let saltData: Data
         if let savedKey = KeychainHelper.loadData(forKey: Self.wrapKeyAccount(for: pair.id)),
@@ -157,14 +197,13 @@ final class CloakedArchiveService: @unchecked Sendable {
             wrapKeyData = savedKey
             saltData = savedSalt
         } else {
-            // Fallback for legacy folder without explicit password: use folder's title as recovery key so data isn't permanently orphaned
             var fallbackSalt = [UInt8](repeating: 0, count: 16)
             _ = SecRandomCopyBytes(kSecRandomDefault, fallbackSalt.count, &fallbackSalt)
             saltData = Data(fallbackSalt)
             wrapKeyData = Self.deriveSymmetricKeyData(password: pair.title, salt: saltData)
         }
 
-        // Immediately destroy the pre-derived wrapping key from Keychain!
+        // Destroy the pre-derived wrapping key from Keychain immediately
         removeFolderEncryptionKey(for: pair.id)
 
         let archiveId = UUID()
@@ -172,7 +211,6 @@ final class CloakedArchiveService: @unchecked Sendable {
         let filesDestDir = archiveDir.appendingPathComponent("payload", isDirectory: true)
         try? fm.createDirectory(at: archiveDir, withIntermediateDirectories: true)
 
-        // Instantaneous APFS move (< 10ms) out of visible Public/Private library!
         if fm.fileExists(atPath: sourceFolderURL.path) {
             try? fm.moveItem(at: sourceFolderURL, to: filesDestDir)
         } else {
@@ -185,7 +223,6 @@ final class CloakedArchiveService: @unchecked Sendable {
         let smbPwd = SMBClientService.loadPassword(for: pair.id)
         let manifest = SyncManifest.load(for: pair.id)
 
-        // Remove credentials & manifest from active storage
         SMBClientService.deletePassword(for: pair.id)
         SyncManifest.delete(for: pair.id)
 
@@ -220,7 +257,6 @@ final class CloakedArchiveService: @unchecked Sendable {
 
         let wasAlreadyVaultEncrypted = (pair.privacyMode == .privateVault)
 
-        // Encrypt every file in `filesDestDir` using `archiveDataKey` in background
         Task.detached(priority: .userInitiated) {
             Self.encryptDirectoryWithArchiveKey(
                 directoryURL: filesDestDir,
@@ -241,27 +277,30 @@ final class CloakedArchiveService: @unchecked Sendable {
         guard let enumerator = FileManager.default.enumerator(
             at: directoryURL,
             includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
+            options: []
         ) else {
             return
         }
 
         for case let fileURL as URL in enumerator {
+            let name = fileURL.lastPathComponent
+            if name.hasPrefix(".clk_") || name.hasPrefix(".unclk_") || name.hasPrefix(".ipadsync_") {
+                continue
+            }
             guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
                   vals.isRegularFile == true else {
                 continue
             }
             if unwrapVaultMasterFirst && VaultCryptoService.shared.isEncryptedFile(at: fileURL) {
-                // Unwrap from global VaultCryptoService master key first so archive strictly depends ONLY on `archiveKey`!
                 try? VaultCryptoService.shared.decryptFileInPlaceIfEncrypted(at: fileURL)
             }
             try? encryptSingleFile(at: fileURL, using: archiveKey, modDate: vals.contentModificationDate)
         }
     }
 
-    // MARK: - Search-Bar Password Probe & Restoration
+    // MARK: - Search-Bar Password Probe & Multi-Session Complete Restoration
 
-    /// Probes all cloaked archives belonging to `mode` against `candidatePassword` typed into the Search Bar.
+    /// Finds ALL cloaked archives across ALL past cloaking sessions in `mode` that match `candidatePassword`.
     func findMatchingArchives(forPassword candidatePassword: String, inMode mode: SyncPrivacyMode) -> [MatchedCloakedArchive] {
         let trimmed = candidatePassword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
@@ -270,7 +309,7 @@ final class CloakedArchiveService: @unchecked Sendable {
         guard let subdirs = try? FileManager.default.contentsOfDirectory(
             at: root,
             includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
+            options: []
         ) else {
             return []
         }
@@ -278,7 +317,6 @@ final class CloakedArchiveService: @unchecked Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
-        // Cache derived keys by salt in case multiple folders share the same salt
         var derivedCache: [String: Data] = [:]
         var matches: [MatchedCloakedArchive] = []
 
@@ -321,7 +359,7 @@ final class CloakedArchiveService: @unchecked Sendable {
         return matches
     }
 
-    /// Restores matched cloaked archives back into their original Public or Private library and re-registers their SyncPairs.
+    /// Restores ALL matched cloaked archives across multiple cloaking runs, merging files & manifests cleanly without losing any files.
     func restoreArchives(_ archives: [MatchedCloakedArchive]) async {
         await Task.detached(priority: .userInitiated) {
             Self.archiveCipherLock.lock()
@@ -339,71 +377,128 @@ final class CloakedArchiveService: @unchecked Sendable {
             let archiveKey = SymmetricKey(data: archiveKeyData)
             let payloadFilesDir = match.archiveDirectoryURL.appendingPathComponent("payload", isDirectory: true)
 
-            // 1. Decrypt all files inside payloadFilesDir back to plaintext (and re-encrypt with VaultCryptoService if Private!)
-            if let enumerator = fm.enumerator(
-                at: payloadFilesDir,
-                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-            ) {
-                for case let fileURL as URL in enumerator {
-                    guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
-                          vals.isRegularFile == true else {
-                        continue
-                    }
-                    try? Self.decryptSingleFile(at: fileURL, using: archiveKey, modDate: vals.contentModificationDate)
-                    if payload.pair.privacyMode == .privateVault {
-                        try? VaultCryptoService.shared.encryptFileInPlace(at: fileURL, preservingModifiedDate: vals.contentModificationDate)
+            // 1. Decrypt all files inside payloadFilesDir (and re-encrypt with VaultCryptoService if Private!)
+            await Task.detached(priority: .userInitiated) {
+                if let enumerator = FileManager.default.enumerator(
+                    at: payloadFilesDir,
+                    includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+                    options: []
+                ) {
+                    for case let fileURL as URL in enumerator {
+                        let name = fileURL.lastPathComponent
+                        if name.hasPrefix(".clk_") || name.hasPrefix(".unclk_") { continue }
+                        guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                              vals.isRegularFile == true else {
+                            continue
+                        }
+                        try? Self.decryptSingleFile(at: fileURL, using: archiveKey, modDate: vals.contentModificationDate)
+                        if payload.pair.privacyMode == .privateVault {
+                            try? VaultCryptoService.shared.encryptFileInPlace(at: fileURL, preservingModifiedDate: vals.contentModificationDate)
+                        }
                     }
                 }
+            }.value
+
+            // 2. Determine target pair ID (if a pair with the same localFolderName & privacyMode already exists from an earlier restored run, merge into it!)
+            let activePairToRestore: SyncPair = await MainActor.run {
+                if let existingSameFolder = SyncStore.shared.syncPairs.first(where: {
+                    $0.privacyMode == payload.pair.privacyMode &&
+                    $0.localFolderName.lowercased() == payload.pair.localFolderName.lowercased()
+                }) {
+                    return existingSameFolder
+                }
+                return payload.pair
             }
 
-            // 2. Move folder back to pair.localFolderURL
-            let destFolderURL = payload.pair.localFolderURL
+            let destFolderURL = activePairToRestore.localFolderURL
             let destParent = destFolderURL.deletingLastPathComponent()
             if !fm.fileExists(atPath: destParent.path) {
                 try? fm.createDirectory(at: destParent, withIntermediateDirectories: true)
             }
-            if fm.fileExists(atPath: destFolderURL.path) {
-                // Merge into existing directory if needed
-                if let children = try? fm.contentsOfDirectory(atPath: payloadFilesDir.path) {
-                    for child in children {
-                        let s = payloadFilesDir.appendingPathComponent(child)
-                        let d = destFolderURL.appendingPathComponent(child)
-                        if !fm.fileExists(atPath: d.path) {
-                            try? fm.moveItem(at: s, to: d)
-                        }
-                    }
+
+            // 3. Recursive directory merge so multi-run cloaked folders combine 100% of files & subfolders!
+            if fm.fileExists(atPath: payloadFilesDir.path) {
+                if !fm.fileExists(atPath: destFolderURL.path) {
+                    try? fm.moveItem(at: payloadFilesDir, to: destFolderURL)
+                } else {
+                    Self.mergeDirectoryTreeRecursively(from: payloadFilesDir, into: destFolderURL)
                 }
-            } else if fm.fileExists(atPath: payloadFilesDir.path) {
-                try? fm.moveItem(at: payloadFilesDir, to: destFolderURL)
             }
 
-            // 3. Re-arm wrapping key & salt in Keychain so future emergency cloaks work automatically
+            // 4. Re-arm wrapping key & salt in Keychain for activePairToRestore.id so future emergency cloaks work automatically
             if let saltData = Data(base64Encoded: match.kdfSaltBase64) {
-                KeychainHelper.saveData(saltData, forKey: Self.saltAccount(for: payload.pair.id))
-                KeychainHelper.saveData(match.derivedWrappingKeyData, forKey: Self.wrapKeyAccount(for: payload.pair.id))
+                KeychainHelper.saveData(saltData, forKey: Self.saltAccount(for: activePairToRestore.id))
+                KeychainHelper.saveData(match.derivedWrappingKeyData, forKey: Self.wrapKeyAccount(for: activePairToRestore.id))
             }
 
-            // 4. Restore manifest & SyncPair in Settings
-            try? payload.manifest.save()
+            // 5. Merge manifest entries & upsert SyncPair in Settings
+            var mergedManifest = SyncManifest.load(for: activePairToRestore.id)
+            for (k, v) in payload.manifest.entries {
+                mergedManifest.entries[k] = v
+            }
+            mergedManifest.updatedAt = Date()
+            try? mergedManifest.save()
+
             await MainActor.run {
                 SyncStore.shared.upsertPair(
-                    payload.pair,
-                    smbPassword: payload.pair.provider == .smb ? payload.smbPassword : nil
+                    activePairToRestore,
+                    smbPassword: activePairToRestore.provider == .smb ? payload.smbPassword : nil
                 )
             }
 
-            // 5. Remove archive directory
+            // 6. Remove restored archive directory
             try? fm.removeItem(at: match.archiveDirectoryURL)
         }
 
         await MainActor.run {
             MediaGalleryIndexer.shared.reloadLibrary()
             StorageQuotaManager.shared.refresh()
+            NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
         }
     }
 
-    // MARK: - Streaming Chunked File Cipher for Cloaked Archives
+    private static func mergeDirectoryTreeRecursively(from sourceDir: URL, into targetDir: URL) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: targetDir.path) {
+            try? fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        }
+        guard let children = try? fm.contentsOfDirectory(
+            at: sourceDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+            options: []
+        ) else {
+            return
+        }
+
+        for srcItem in children {
+            let dstItem = targetDir.appendingPathComponent(srcItem.lastPathComponent)
+            let isDir = (try? srcItem.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+
+            if isDir {
+                mergeDirectoryTreeRecursively(from: srcItem, into: dstItem)
+            } else {
+                if !fm.fileExists(atPath: dstItem.path) {
+                    try? fm.moveItem(at: srcItem, to: dstItem)
+                } else {
+                    // Check if sizes differ; if different file with same name across runs, keep both!
+                    let srcSize = (try? fm.attributesOfItem(atPath: srcItem.path)[.size] as? NSNumber)?.int64Value ?? 0
+                    let dstSize = (try? fm.attributesOfItem(atPath: dstItem.path)[.size] as? NSNumber)?.int64Value ?? 0
+                    if srcSize != dstSize {
+                        let stem = dstItem.deletingPathExtension().lastPathComponent
+                        let ext = dstItem.pathExtension
+                        let stamp = Int(Date().timeIntervalSince1970)
+                        let altName = ext.isEmpty ? "\(stem)_\(stamp)" : "\(stem)_\(stamp).\(ext)"
+                        let altDst = targetDir.appendingPathComponent(altName)
+                        try? fm.moveItem(at: srcItem, to: altDst)
+                    } else {
+                        try? fm.removeItem(at: srcItem)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Streaming Chunked File Cipher
 
     private static func isCloakEncrypted(at url: URL) -> Bool {
         guard let h = try? FileHandle(forReadingFrom: url) else { return false }

@@ -257,6 +257,7 @@ final class SyncStore: ObservableObject {
 
         MediaGalleryIndexer.shared.clearImmediatelyAndReload(mode: mode)
         StorageQuotaManager.shared.refresh()
+        NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
     }
 

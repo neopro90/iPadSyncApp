@@ -421,6 +421,48 @@ final class MediaGalleryIndexer: ObservableObject {
         StorageQuotaManager.shared.refresh()
     }
 
+    /// Exports selected photos/videos (from either Public or AES-256 encrypted Private vault) directly into Apple's Photos app.
+    func exportItemsToApplePhotos(_ targets: [VaultMediaItem]) async -> (imported: Int, failed: Int) {
+        guard !targets.isEmpty else { return (0, 0) }
+        let auth = await PhotoLibraryImporter.ensureReadWriteAccess()
+        guard auth == .authorized || auth == .limited else {
+            return (0, targets.count)
+        }
+
+        var imported = 0
+        var failed = 0
+
+        for item in targets {
+            var sourceURL = item.url
+            var tempToRemove: URL? = nil
+
+            if item.isPrivateVault && VaultCryptoService.shared.isEncryptedFile(at: item.url) {
+                if let decURL = try? VaultCryptoService.shared.decryptToEphemeralTempFile(from: item.url) {
+                    sourceURL = decURL
+                    tempToRemove = (decURL != item.url) ? decURL : nil
+                } else {
+                    failed += 1
+                    continue
+                }
+            }
+
+            defer {
+                if let temp = tempToRemove {
+                    try? FileManager.default.removeItem(at: temp)
+                }
+            }
+
+            do {
+                _ = try await PhotoLibraryImporter.shared.importMedia(at: sourceURL, albumTitle: item.albumName)
+                imported += 1
+            } catch {
+                failed += 1
+            }
+        }
+
+        return (imported, failed)
+    }
+
     func clearImmediatelyAndReload(mode: SyncPrivacyMode) {
         switch mode {
         case .publicFolder:
