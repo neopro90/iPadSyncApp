@@ -49,6 +49,40 @@ final class SyncStore: ObservableObject {
         loadPairs()
         migratePairFoldersIfNeeded()
         loadLogs()
+        scheduleStartupDuplicateSweep()
+    }
+
+    /// Automatically sweeps and cleans up any duplicate files across Public and Private libraries on launch
+    /// (including duplicates left behind when an old config was deleted while keeping files and a new config was created).
+    private func scheduleStartupDuplicateSweep() {
+        let pubActive = Set(
+            syncPairs
+                .filter { $0.privacyMode == .publicFolder }
+                .map { SyncPair.sanitizeFolderName($0.localFolderName).lowercased() }
+        )
+        let privActive = Set(
+            syncPairs
+                .filter { $0.privacyMode == .privateVault }
+                .map { SyncPair.sanitizeFolderName($0.localFolderName).lowercased() }
+        )
+        Task.detached(priority: .utility) {
+            let cleanedPub = Self.deduplicateLibraryFiles(
+                targetPairFolder: nil,
+                isPrivateVault: false,
+                activePairFolderNamesLower: pubActive
+            )
+            let cleanedPriv = Self.deduplicateLibraryFiles(
+                targetPairFolder: nil,
+                isPrivateVault: true,
+                activePairFolderNamesLower: privActive
+            )
+            if cleanedPub > 0 || cleanedPriv > 0 {
+                await MainActor.run {
+                    StorageQuotaManager.shared.refresh()
+                    NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
+                }
+            }
+        }
     }
 
     func syncState(for mode: SyncPrivacyMode) -> TabSyncRuntimeState {
@@ -812,23 +846,33 @@ final class SyncStore: ObservableObject {
             }
         }
 
-        // First clean up any existing exact binary duplicates inside this library (including leftover renamed/orphan folders)
+        // 1. Adopt matching files from any deleted config's orphan folders in the same tab BEFORE planning downloads!
+        // When user deletes an old config ("keep downloaded files") and creates/edits a new config for the same remote folder,
+        // existing files are moved instantaneously into `localRoot` without re-downloading or creating a 2nd duplicate copy!
         let activeFolderNamesInMode = Set(
             self.syncPairs
                 .filter { $0.privacyMode == pair.privacyMode }
                 .map { SyncPair.sanitizeFolderName($0.localFolderName).lowercased() }
         )
-        let preCleanedDuplicates = await Task.detached(priority: .userInitiated) {
-            Self.deduplicateLibraryFiles(
+        let remoteItemsSnapshot = Array(remoteMap.values)
+        let (adoptedFromOrphans, preCleanedDuplicates) = await Task.detached(priority: .userInitiated) {
+            let adopted = Self.adoptMatchingOrphanFiles(
+                intoPairFolder: localRoot,
+                remoteItems: remoteItemsSnapshot,
+                isPrivateVault: pair.privacyMode == .privateVault,
+                activePairFolderNamesLower: activeFolderNamesInMode
+            )
+            let cleaned = Self.deduplicateLibraryFiles(
                 targetPairFolder: localRoot,
                 isPrivateVault: pair.privacyMode == .privateVault,
                 activePairFolderNamesLower: activeFolderNamesInMode
             )
+            return (adopted, cleaned)
         }.value
 
-        // Refresh localMap if pre-clean moved or removed duplicate files
+        // Refresh localMap after orphan adoption / pre-clean
         let effectiveLocalMap: [String: LocalFileEntry]
-        if preCleanedDuplicates > 0 {
+        if adoptedFromOrphans > 0 || preCleanedDuplicates > 0 {
             effectiveLocalMap = Self.scanLocalDirectory(
                 rootURL: localRoot,
                 isPrivateVault: pair.privacyMode == .privateVault,
@@ -838,6 +882,13 @@ final class SyncStore: ObservableObject {
         } else {
             effectiveLocalMap = localMap
         }
+
+        // Index ALL existing files across the ENTIRE active tab library (including sibling sync configs & remaining orphan files)
+        // so we never download a 2nd duplicate copy into the same Album!
+        let libraryWideIndex = Self.scanEntireLibraryIndex(
+            isPrivateVault: pair.privacyMode == .privateVault,
+            excludingPairRoot: localRoot
+        )
 
         // Build canonical (NFC + case-insensitive) lookup tables so casing/Unicode form differences never re-download or duplicate!
         var localByCanonical: [String: LocalFileEntry] = [:]
@@ -959,8 +1010,22 @@ final class SyncStore: ObservableObject {
                 }
 
             case (.none, .some(let rem)):
-                // If this remote file was already verified as an exact content duplicate of another file in this folder, never download it again!
+                // If this remote file was already verified as an exact content duplicate, never download it again!
                 if let base = base, base.skippedAsDuplicate == true, base.size == rem.size {
+                    continue
+                }
+                // If another folder in this SAME tab library already holds this exact (Album + Filename + ByteSize), skip downloading a 2nd duplicate!
+                if rem.size > 0 && libraryWideIndex.albumNameSizeKeys.contains(Self.albumFileNameSizeKey(relativePath: rem.relativePath, size: rem.size)) {
+                    let nowDate = rem.modifiedDate ?? Date()
+                    manifest.entries[rem.relativePath] = ManifestEntry(
+                        relativePath: rem.relativePath,
+                        size: rem.size,
+                        localModified: nowDate,
+                        remoteModified: nowDate,
+                        remoteId: rem.remoteId,
+                        md5Checksum: rem.md5Checksum,
+                        skippedAsDuplicate: true
+                    )
                     continue
                 }
                 let remDate = rem.modifiedDate ?? Date()
@@ -1033,7 +1098,10 @@ final class SyncStore: ObservableObject {
         if plan.isEmpty {
             manifest.updatedAt = Date()
             try? manifest.save()
-            let cleanNote = preCleanedDuplicates > 0 ? " • Đã dọn \(preCleanedDuplicates) tệp trùng lặp." : ""
+            var extraNotes: [String] = []
+            if adoptedFromOrphans > 0 { extraNotes.append("Đã kế thừa \(adoptedFromOrphans) tệp sẵn có") }
+            if preCleanedDuplicates > 0 { extraNotes.append("Đã dọn \(preCleanedDuplicates) tệp trùng lặp") }
+            let suffix = extraNotes.isEmpty ? "" : " • " + extraNotes.joined(separator: " • ")
             return SyncRunRecord(
                 id: UUID(),
                 pairId: pair.id,
@@ -1049,13 +1117,14 @@ final class SyncStore: ObservableObject {
                 bytesDownloaded: 0,
                 bytesUploaded: 0,
                 succeeded: true,
-                summaryMessage: "Mọi tệp đều đã đồng bộ mới nhất (\(effectiveLocalMap.count) tệp)\(cleanNote)",
+                summaryMessage: "Mọi tệp đều đã đồng bộ mới nhất (\(effectiveLocalMap.count) tệp)\(suffix)",
                 events: []
             )
         }
 
-        // Build size -> local file URLs map + lazy SHA-256 cache to catch duplicate-content files before saving them!
-        var localFilesBySize: [Int64: [URL]] = [:]
+        // Seed size -> local file URLs map from BOTH this pair's folder AND the entire tab library root
+        // so SHA-256 verification prevents any duplicate file across the whole tab!
+        var localFilesBySize: [Int64: [URL]] = libraryWideIndex.filesBySize
         for (_, locEntry) in effectiveLocalMap where locEntry.size > 0 {
             localFilesBySize[locEntry.size, default: []].append(locEntry.url)
         }
@@ -1510,14 +1579,25 @@ final class SyncStore: ObservableObject {
         manifest.updatedAt = Date()
         try? manifest.save()
 
+        // Final post-sync deduplication sweep across the tab library so zero duplicate copies can ever remain after downloading
+        let postCleanedDuplicates = await Task.detached(priority: .userInitiated) {
+            Self.deduplicateLibraryFiles(
+                targetPairFolder: localRoot,
+                isPrivateVault: pair.privacyMode == .privateVault,
+                activePairFolderNamesLower: activeFolderNamesInMode
+            )
+        }.value
+
         let succeeded = (errorCount == 0) && !Task.isCancelled
         var summaryParts: [String] = []
-        let totalDeletedCount = deletedCount + preCleanedDuplicates
+        let totalCleanedDuplicates = preCleanedDuplicates + postCleanedDuplicates
+        let totalDeletedCount = deletedCount + totalCleanedDuplicates
         if downloadedCount > 0 { summaryParts.append("Tải về \(downloadedCount)") }
+        if adoptedFromOrphans > 0 { summaryParts.append("Kế thừa \(adoptedFromOrphans) tệp cũ") }
         if photosImportedCount > 0 { summaryParts.append("Đưa vào Ảnh \(photosImportedCount)") }
         if uploadedCount > 0 { summaryParts.append("Đẩy lên \(uploadedCount)") }
         if deletedCount > 0 { summaryParts.append("Xoá \(deletedCount)") }
-        if preCleanedDuplicates > 0 { summaryParts.append("Dọn trùng \(preCleanedDuplicates)") }
+        if totalCleanedDuplicates > 0 { summaryParts.append("Dọn trùng \(totalCleanedDuplicates)") }
         if quotaStopped { summaryParts.append("Chạm ngưỡng bảo vệ bộ nhớ trống") }
         if errorCount > 0 && !quotaStopped { summaryParts.append("Lỗi \(errorCount)") }
         if Task.isCancelled { summaryParts.append("Đã huỷ giữa chừng") }
@@ -1598,10 +1678,205 @@ final class SyncStore: ObservableObject {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    struct LibraryWideFileIndex: Sendable {
+        var filesBySize: [Int64: [URL]] = [:]
+        var albumNameSizeKeys: Set<String> = []
+    }
+
+    nonisolated static func albumFileNameSizeKey(relativePath: String, size: Int64) -> String {
+        let norm = RemoteItem.normalizeRelativePath(relativePath)
+        let segs = norm.split(separator: "/").map(String.init)
+        let fileName = (segs.last ?? norm).lowercased()
+        let parentAlbum = (segs.dropLast().last ?? "").lowercased()
+        return "\(parentAlbum)|\(fileName)|\(size)"
+    }
+
+    nonisolated static func scanEntireLibraryIndex(
+        isPrivateVault: Bool,
+        excludingPairRoot: URL
+    ) -> LibraryWideFileIndex {
+        var index = LibraryWideFileIndex()
+        let libraryRoot = isPrivateVault
+            ? VaultStorageConfig.privateVaultFoldersRootURL()
+            : VaultStorageConfig.publicDocumentsRootURL()
+        let resolvedLibRoot = libraryRoot.resolvingSymlinksInPath().standardizedFileURL
+        let excludedPrefix = excludingPairRoot.resolvingSymlinksInPath().standardizedFileURL.path
+
+        guard let enumerator = FileManager.default.enumerator(
+            at: resolvedLibRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return index
+        }
+
+        let libPath = resolvedLibRoot.path
+        for case let fileURL as URL in enumerator {
+            let name = fileURL.lastPathComponent
+            if name.hasPrefix(".ipadsync_") || RemoteItem.isSystemJunkFile(name: name) { continue }
+            let resolvedFull = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if resolvedFull == excludedPrefix || resolvedFull.hasPrefix(excludedPrefix + "/") {
+                continue
+            }
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true else { continue }
+            let logicalSize = isPrivateVault
+                ? VaultCryptoService.shared.logicalPlaintextSize(of: fileURL)
+                : Int64(vals.fileSize ?? 0)
+            guard logicalSize > 0 else { continue }
+
+            index.filesBySize[logicalSize, default: []].append(fileURL)
+            if resolvedFull.hasPrefix(libPath) {
+                let rel = RemoteItem.normalizeRelativePath(String(resolvedFull.dropFirst(libPath.count)))
+                index.albumNameSizeKeys.insert(albumFileNameSizeKey(relativePath: rel, size: logicalSize))
+            }
+        }
+        return index
+    }
+
+    /// Adopts (moves) existing files from deleted-config orphan folders in the same tab directly into `intoPairFolder`
+    /// whenever `(album + filename + byteSize)` or `(filename + byteSize)` matches a remote file, preventing re-downloads & duplicates!
+    nonisolated static func adoptMatchingOrphanFiles(
+        intoPairFolder: URL,
+        remoteItems: [RemoteItem],
+        isPrivateVault: Bool,
+        activePairFolderNamesLower: Set<String>
+    ) -> Int {
+        guard !remoteItems.isEmpty else { return 0 }
+        let libraryRoot = isPrivateVault
+            ? VaultStorageConfig.privateVaultFoldersRootURL()
+            : VaultStorageConfig.publicDocumentsRootURL()
+        let resolvedLibRoot = libraryRoot.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedTargetRoot = intoPairFolder.resolvingSymlinksInPath().standardizedFileURL.path
+        let fm = FileManager.default
+
+        guard let topDirs = try? fm.contentsOfDirectory(
+            at: resolvedLibRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+
+        let orphanDirs = topDirs.filter { dirURL in
+            let full = dirURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if full == resolvedTargetRoot { return false }
+            return !activePairFolderNamesLower.contains(dirURL.lastPathComponent.lowercased())
+        }
+        guard !orphanDirs.isEmpty else { return 0 }
+
+        var byAlbumNameSize: [String: [URL]] = [:]
+        var byNameSize: [String: [URL]] = [:]
+
+        for orphanDir in orphanDirs {
+            let orphanPrefix = orphanDir.resolvingSymlinksInPath().standardizedFileURL.path
+            guard let enumerator = fm.enumerator(
+                at: orphanDir,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for case let fileURL as URL in enumerator {
+                let name = fileURL.lastPathComponent.precomposedStringWithCanonicalMapping
+                if name.hasPrefix(".ipadsync_") || RemoteItem.isSystemJunkFile(name: name) { continue }
+                guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      vals.isRegularFile == true else { continue }
+                let logicalSize = isPrivateVault
+                    ? VaultCryptoService.shared.logicalPlaintextSize(of: fileURL)
+                    : Int64(vals.fileSize ?? 0)
+                guard logicalSize > 0 else { continue }
+
+                let resolvedFull = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+                let relInOrphan = resolvedFull.hasPrefix(orphanPrefix)
+                    ? RemoteItem.normalizeRelativePath(String(resolvedFull.dropFirst(orphanPrefix.count)))
+                    : name
+                let exactKey = albumFileNameSizeKey(relativePath: relInOrphan, size: logicalSize)
+                let looseKey = "\(name.lowercased())|\(logicalSize)"
+
+                byAlbumNameSize[exactKey, default: []].append(fileURL)
+                byNameSize[looseKey, default: []].append(fileURL)
+            }
+        }
+
+        guard !byNameSize.isEmpty else { return 0 }
+
+        var adoptedCount = 0
+        var usedPaths = Set<String>()
+
+        for rem in remoteItems where rem.size > 0 {
+            let destURL = localURL(root: intoPairFolder, relativePath: rem.relativePath)
+            if fm.fileExists(atPath: destURL.path) { continue }
+
+            let exactKey = albumFileNameSizeKey(relativePath: rem.relativePath, size: rem.size)
+            let looseKey = "\(rem.name.precomposedStringWithCanonicalMapping.lowercased())|\(rem.size)"
+
+            var chosenOrphanURL: URL? = nil
+            if let exactList = byAlbumNameSize[exactKey] {
+                chosenOrphanURL = exactList.first { !usedPaths.contains($0.path) && fm.fileExists(atPath: $0.path) }
+            }
+            if chosenOrphanURL == nil, let looseList = byNameSize[looseKey] {
+                chosenOrphanURL = looseList.first { !usedPaths.contains($0.path) && fm.fileExists(atPath: $0.path) }
+            }
+
+            guard let srcURL = chosenOrphanURL else { continue }
+            let destParent = destURL.deletingLastPathComponent()
+            if !fm.fileExists(atPath: destParent.path) {
+                try? fm.createDirectory(at: destParent, withIntermediateDirectories: true)
+            }
+            if (try? fm.moveItem(at: srcURL, to: destURL)) != nil {
+                usedPaths.insert(srcURL.path)
+                adoptedCount += 1
+            }
+        }
+
+        for orphanDir in orphanDirs {
+            pruneEmptyDirectoriesBottomUp(at: orphanDir)
+        }
+
+        return adoptedCount
+    }
+
+    @discardableResult
+    nonisolated private static func pruneEmptyDirectoriesBottomUp(at dirURL: URL) -> Bool {
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: dirURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        ) else {
+            return false
+        }
+
+        var hasRemainingEntries = false
+        for child in children {
+            let name = child.lastPathComponent
+            if RemoteItem.isSystemJunkFile(name: name) {
+                try? fm.removeItem(at: child)
+                continue
+            }
+            let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir {
+                let removed = pruneEmptyDirectoriesBottomUp(at: child)
+                if !removed {
+                    hasRemainingEntries = true
+                }
+            } else {
+                hasRemainingEntries = true
+            }
+        }
+
+        if !hasRemainingEntries {
+            if (try? fm.removeItem(at: dirURL)) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Scans the active library root (Public or Private) to remove exact binary duplicates (same logical size + same SHA-256),
     /// preferring files inside active `SyncPair` folders over leftover/orphan folders and clean names over `(1)` / `(iPad-...)` copies.
     nonisolated static func deduplicateLibraryFiles(
-        targetPairFolder: URL,
+        targetPairFolder: URL?,
         isPrivateVault: Bool,
         activePairFolderNamesLower: Set<String>
     ) -> Int {
@@ -1609,7 +1884,7 @@ final class SyncStore: ObservableObject {
             ? VaultStorageConfig.privateVaultFoldersRootURL()
             : VaultStorageConfig.publicDocumentsRootURL()
         let resolvedLibRoot = libraryRoot.resolvingSymlinksInPath().standardizedFileURL
-        let resolvedPairPath = targetPairFolder.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedPairPath = targetPairFolder?.resolvingSymlinksInPath().standardizedFileURL.path
 
         guard let enumerator = FileManager.default.enumerator(
             at: resolvedLibRoot,
@@ -1647,13 +1922,14 @@ final class SyncStore: ObservableObject {
             let topSeg = rel.split(separator: "/").first.map(String.init)?.lowercased() ?? ""
             let stem = fileURL.deletingPathExtension().lastPathComponent
             let looksLikeCopy = stem.contains("(iPad-") || stem.range(of: #"\(\d+\)$"#, options: .regularExpression) != nil
+            let isInsideTarget = resolvedPairPath.map { resolvedFull == $0 || resolvedFull.hasPrefix($0 + "/") } ?? false
 
             byLogicalSize[logicalSize, default: []].append(
                 Candidate(
                     url: fileURL,
                     fullPath: resolvedFull,
                     topFolderLower: topSeg,
-                    inTargetPair: resolvedFull.hasPrefix(resolvedPairPath),
+                    inTargetPair: isInsideTarget,
                     inActivePair: activePairFolderNamesLower.contains(topSeg),
                     hasCopySuffix: looksLikeCopy
                 )
@@ -1662,9 +1938,6 @@ final class SyncStore: ObservableObject {
 
         var removedCount = 0
         for (_, group) in byLogicalSize where group.count > 1 {
-            // Only hash groups that touch either the target pair folder or an orphaned folder
-            guard group.contains(where: { $0.inTargetPair || !$0.inActivePair }) else { continue }
-
             // Sort so the best canonical copy to KEEP comes first!
             let sorted = group.sorted { a, b in
                 if a.inActivePair != b.inActivePair { return a.inActivePair && !b.inActivePair }
@@ -1679,11 +1952,8 @@ final class SyncStore: ObservableObject {
                     continue
                 }
                 if seenHashes.contains(sha) {
-                    // Only auto-remove if duplicate is inside the current pair folder OR inside an orphan non-active folder
-                    if cand.inTargetPair || !cand.inActivePair {
-                        if (try? FileManager.default.removeItem(at: cand.url)) != nil {
-                            removedCount += 1
-                        }
+                    if (try? FileManager.default.removeItem(at: cand.url)) != nil {
+                        removedCount += 1
                     }
                 } else {
                     seenHashes.insert(sha)
@@ -1691,7 +1961,7 @@ final class SyncStore: ObservableObject {
             }
         }
 
-        // Remove any leftover empty orphan top-level directories
+        // Recursively prune any leftover empty orphan directory trees (including empty subfolder hierarchies)
         if let topDirs = try? FileManager.default.contentsOfDirectory(
             at: resolvedLibRoot,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -1700,10 +1970,7 @@ final class SyncStore: ObservableObject {
             for dirURL in topDirs {
                 let folderLower = dirURL.lastPathComponent.lowercased()
                 if !activePairFolderNamesLower.contains(folderLower) {
-                    let children = (try? FileManager.default.contentsOfDirectory(atPath: dirURL.path)) ?? []
-                    if children.isEmpty {
-                        try? FileManager.default.removeItem(at: dirURL)
-                    }
+                    pruneEmptyDirectoriesBottomUp(at: dirURL)
                 }
             }
         }
