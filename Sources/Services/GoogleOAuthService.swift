@@ -221,7 +221,11 @@ final class GoogleOAuthService: NSObject, ObservableObject {
             clientSecret: clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         )
         if refreshed.accountEmail == nil {
-            refreshed.accountEmail = current.accountEmail ?? (try? await fetchUserEmail(accessToken: refreshed.accessToken))
+            if let existingEmail = current.accountEmail {
+                refreshed.accountEmail = existingEmail
+            } else {
+                refreshed.accountEmail = try? await fetchUserEmail(accessToken: refreshed.accessToken)
+            }
         }
         persistTokens(refreshed)
         return refreshed.accessToken
