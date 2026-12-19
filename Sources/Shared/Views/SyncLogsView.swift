@@ -3,10 +3,13 @@ import SwiftUI
 struct SyncLogsView: View {
     @EnvironmentObject private var syncStore: SyncStore
 
-    var allowPrivateAccess: Bool = true
+    let scopeMode: SyncPrivacyMode
 
     private var visibleLogs: [SyncRunRecord] {
-        syncStore.syncLogs.filter { allowPrivateAccess || !syncStore.isPrivateLog($0) }
+        syncStore.syncLogs.filter { record in
+            let isPriv = syncStore.isPrivateLog(record)
+            return scopeMode == .privateVault ? isPriv : !isPriv
+        }
     }
 
     var body: some View {

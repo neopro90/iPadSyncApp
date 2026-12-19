@@ -14,6 +14,11 @@ enum PhotosPrimarySection: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct SettingsModalTarget: Identifiable {
+    let id = UUID()
+    let scopeMode: SyncPrivacyMode
+}
+
 struct FullScreenViewerPayload: Identifiable {
     let id = UUID()
     let items: [VaultMediaItem]
@@ -26,7 +31,7 @@ struct ApplePhotosMainView: View {
     @EnvironmentObject private var lockManager: PasscodeLockManager
 
     @State private var activeVaultTab: GalleryVaultTab = .publicTab
-    @State private var showSyncSettingsModal: Bool = false
+    @State private var settingsModalTarget: SettingsModalTarget? = nil
 
     // Shared header controls state per active tab
     @State private var columnCount: Int = 5
@@ -148,15 +153,25 @@ struct ApplePhotosMainView: View {
                 refreshCloakedIndicators()
             }
             .onChange(of: lockManager.factoryResetGeneration) { _ in
-                showSyncSettingsModal = false
+                settingsModalTarget = nil
                 isSearchExpanded = false
                 publicSearchText = ""
                 privateSearchText = ""
                 activeVaultTab = .publicTab
                 refreshCloakedIndicators()
             }
-            .sheet(isPresented: $showSyncSettingsModal) {
-                SyncAndSettingsConsoleView()
+            .onChange(of: lockManager.isLocked) { locked in
+                if locked {
+                    settingsModalTarget = nil
+                }
+            }
+            .onChange(of: lockManager.isPrivateLibraryUnlocked) { unlocked in
+                if !unlocked && settingsModalTarget?.scopeMode == .privateVault {
+                    settingsModalTarget = nil
+                }
+            }
+            .sheet(item: $settingsModalTarget) { target in
+                SyncAndSettingsConsoleView(scopeMode: target.scopeMode)
                     .environmentObject(syncStore)
                     .environmentObject(indexer)
                     .environmentObject(lockManager)
@@ -199,7 +214,7 @@ struct ApplePhotosMainView: View {
                     if isCurrentTabUnlocked {
                         HStack(spacing: 16) {
                             Button {
-                                showSyncSettingsModal = true
+                                settingsModalTarget = SettingsModalTarget(scopeMode: activeTabPrivacyMode)
                             } label: {
                                 Image(systemName: "gearshape")
                                     .font(.body)

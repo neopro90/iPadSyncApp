@@ -7,13 +7,13 @@ struct AddEditSyncPairView: View {
     @Environment(\.presentationMode) private var presentationMode
 
     let existingPair: SyncPair?
-    var allowPrivateOption: Bool = true
+    let scopeMode: SyncPrivacyMode
 
     @State private var pairId: UUID = UUID()
     @State private var title: String = ""
     @State private var provider: SyncProviderType = .smb
     @State private var localFolderName: String = ""
-    @State private var privacyMode: SyncPrivacyMode = .publicFolder
+    @State private var privacyMode: SyncPrivacyMode
     @State private var exportPublicToApplePhotos: Bool = false
     @State private var direction: SyncDirectionMode = .twoWay
     @State private var conflictPolicy: ConflictResolutionPolicy = .newestWins
@@ -50,9 +50,10 @@ struct AddEditSyncPairView: View {
     @State private var alertMessage: String? = nil
     @State private var showAlert: Bool = false
 
-    init(existingPair: SyncPair? = nil, allowPrivateOption: Bool = true) {
+    init(existingPair: SyncPair? = nil, scopeMode: SyncPrivacyMode = .publicFolder) {
         self.existingPair = existingPair
-        self.allowPrivateOption = allowPrivateOption
+        self.scopeMode = scopeMode
+        self._privacyMode = State(initialValue: existingPair?.privacyMode ?? scopeMode)
     }
 
     private var currentSMBConfig: SMBConnectionConfig {
@@ -89,43 +90,54 @@ struct AddEditSyncPairView: View {
                 }
 
                 Section(
-                    header: Text("Phân loại thư mục đồng bộ (Công khai / Riêng tư)"),
+                    header: Text(
+                        privacyMode == .privateVault
+                        ? "Kho lưu trữ Tab Riêng tư (Mã hoá AES-256-GCM)"
+                        : "Kho lưu trữ Tab Thư viện (Công khai)"
+                    ),
                     footer: Text(
-                        privacyMode == .publicFolder
-                        ? "1. Công khai: Đồng bộ vào thư mục Công khai và hiển thị tại Tab 'Thư viện Công khai' của ứng dụng."
-                        : "2. Riêng tư: Đồng bộ và MÃ HOÁ AES-256-GCM vào thư mục Riêng tư. Hoàn toàn không hiện ở Tab Công khai hay Ảnh/Tệp của iPad — chỉ mở xem được tại Tab 'Thư viện Riêng tư' bằng Passcode Tầng 3."
+                        privacyMode == .privateVault
+                        ? "Tất cả tệp đồng bộ về sẽ được mã hoá AES-256-GCM ngay trên ổ đĩa và chỉ hiển thị độc lập trong Tab 'Riêng tư' (ẩn hoàn toàn khỏi Tab Thư viện cũng như ứng dụng Ảnh/Tệp của iPad)."
+                        : "Tệp đồng bộ về sẽ hiển thị độc lập tại Tab 'Thư viện' (Công khai)."
                     )
                 ) {
-                    ForEach(SyncPrivacyMode.allCases.filter { allowPrivateOption || $0 == .publicFolder }) { mode in
-                        Button {
-                            privacyMode = mode
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: privacyMode == mode ? "checkmark.circle.fill" : "circle")
-                                    .font(.title3)
-                                    .foregroundColor(privacyMode == mode ? (mode == .privateVault ? .purple : .blue) : .secondary)
-                                Image(systemName: mode.systemIcon)
-                                    .foregroundColor(mode == .privateVault ? .purple : .blue)
-                                Text(mode.displayName)
-                                    .font(.subheadline.weight(privacyMode == mode ? .semibold : .regular))
-                                    .foregroundColor(.primary)
-                                Spacer()
-                            }
-                            .padding(.vertical, 4)
+                    HStack(spacing: 12) {
+                        Image(systemName: privacyMode.systemIcon)
+                            .font(.title3)
+                            .foregroundColor(privacyMode == .privateVault ? .purple : .blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(
+                                privacyMode == .privateVault
+                                ? "Thư mục Riêng tư • Mã hoá AES-256"
+                                : "Thư mục Thư viện • Công khai"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(privacyMode == .privateVault ? .purple : .blue)
+                            Text(
+                                privacyMode == .privateVault
+                                ? "Quản lý độc lập bởi Passcode của Tab Riêng tư"
+                                : "Quản lý độc lập bởi Passcode của Tab Thư viện"
+                            )
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                         }
+                        Spacer()
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundColor(privacyMode == .privateVault ? .purple : .blue)
                     }
+                    .padding(.vertical, 4)
 
-                    TextField("Tên thư mục / Album trên iPad (ví dụ: Gia_Dinh hoặc Rieng_Tu)", text: $localFolderName)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
+                    TextField(
+                        privacyMode == .privateVault
+                        ? "Tên Album Riêng tư trên iPad (ví dụ: Bi_Mat)"
+                        : "Tên Album Công khai trên iPad (ví dụ: Gia_Dinh)",
+                        text: $localFolderName
+                    )
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
 
                     if privacyMode == .publicFolder {
                         Toggle("Đồng thời chép bản sao vào ứng dụng 'Ảnh' mặc định của Apple", isOn: $exportPublicToApplePhotos)
-                    }
-
-                    if existingPair?.privacyMode == .privateVault && privacyMode == .publicFolder && lockManager.isPrivatePasscodeSet {
-                        SecureField("Nhập Passcode Riêng tư (Tầng 3) để xác nhận chuyển sang Công khai", text: $downgradeVerificationPin)
-                            .keyboardType(.numberPad)
                     }
                 }
 
@@ -184,7 +196,11 @@ struct AddEditSyncPairView: View {
                     Toggle("Kích hoạt cấu hình này", isOn: $isEnabled)
                 }
             }
-            .navigationTitle(existingPair == nil ? "Thêm thư mục đồng bộ" : "Sửa cấu hình đồng bộ")
+            .navigationTitle(
+                existingPair == nil
+                ? (privacyMode == .privateVault ? "Thêm thư mục Riêng tư" : "Thêm thư mục Công khai")
+                : "Sửa cấu hình đồng bộ"
+            )
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -442,7 +458,10 @@ struct AddEditSyncPairView: View {
     }
 
     private func populateExisting() {
-        guard let p = existingPair else { return }
+        guard let p = existingPair else {
+            privacyMode = scopeMode
+            return
+        }
         pairId = p.id
         title = p.title
         provider = p.provider

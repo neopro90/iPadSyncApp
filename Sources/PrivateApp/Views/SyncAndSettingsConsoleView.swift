@@ -6,12 +6,6 @@ struct PasscodeTierSheetItem: Identifiable {
     let tier: PasscodeTier
 }
 
-enum SettingsAccessLevel {
-    case locked
-    case publicOnly
-    case fullPublicAndPrivate
-}
-
 enum SettingsConsoleSection: String, CaseIterable, Identifiable {
     case syncSources = "Đồng bộ"
     case securityAndSettings = "Cài đặt"
@@ -25,28 +19,35 @@ struct SyncAndSettingsConsoleView: View {
     @EnvironmentObject private var lockManager: PasscodeLockManager
     @Environment(\.presentationMode) private var presentationMode
 
-    @State private var accessLevel: SettingsAccessLevel = .locked
+    /// Strict per-tab isolation: `.publicFolder` when opened from Tab "Thư viện", `.privateVault` when opened from Tab "Riêng tư".
+    let scopeMode: SyncPrivacyMode
+
+    @State private var isAuthenticatedForScope: Bool = false
     @State private var selectedSection: SettingsConsoleSection = .syncSources
     @State private var showAddPairSheet: Bool = false
 
+    private var requiredPasscodeTier: PasscodeTier {
+        scopeMode == .privateVault ? .privateLibrary : .appEntry
+    }
+
     var body: some View {
         Group {
-            if accessLevel == .locked {
+            if !isAuthenticatedForScope {
                 SettingsPasscodeVerificationGateView(
-                    onAuthenticated: { grantedLevel in
-                        accessLevel = grantedLevel
+                    requiredTier: requiredPasscodeTier,
+                    onAuthenticated: {
+                        isAuthenticatedForScope = true
                     },
                     onCancel: {
                         presentationMode.wrappedValue.dismiss()
                     }
                 )
             } else {
-                let canSeePrivate = (accessLevel == .fullPublicAndPrivate)
-                let visibleEnabledPairs = syncStore.syncPairs.filter {
-                    $0.isEnabled && (canSeePrivate || $0.privacyMode == .publicFolder)
+                let scopedEnabledPairs = syncStore.syncPairs.filter {
+                    $0.isEnabled && $0.privacyMode == scopeMode
                 }
-                let visibleLogs = syncStore.syncLogs.filter {
-                    canSeePrivate || !syncStore.isPrivateLog($0)
+                let scopedLogs = syncStore.syncLogs.filter {
+                    scopeMode == .privateVault ? syncStore.isPrivateLog($0) : !syncStore.isPrivateLog($0)
                 }
 
                 NavigationView {
@@ -54,14 +55,14 @@ struct SyncAndSettingsConsoleView: View {
                         switch selectedSection {
                         case .syncSources:
                             SyncPairsView(
-                                allowPrivateAccess: canSeePrivate,
+                                scopeMode: scopeMode,
                                 onRequestAddPair: {
                                     showAddPairSheet = true
                                 }
                             )
                         case .securityAndSettings:
                             UnifiedSettingsView(
-                                allowPrivateAccess: canSeePrivate,
+                                scopeMode: scopeMode,
                                 onClose: {
                                     presentationMode.wrappedValue.dismiss()
                                 },
@@ -70,7 +71,7 @@ struct SyncAndSettingsConsoleView: View {
                                 }
                             )
                         case .logs:
-                            SyncLogsView(allowPrivateAccess: canSeePrivate)
+                            SyncLogsView(scopeMode: scopeMode)
                         }
                     }
                     .navigationBarTitleDisplayMode(.inline)
@@ -95,19 +96,15 @@ struct SyncAndSettingsConsoleView: View {
                             HStack(spacing: 14) {
                                 if selectedSection == .syncSources {
                                     Button {
-                                        if canSeePrivate {
-                                            syncStore.syncAllEnabled()
-                                        } else {
-                                            syncStore.syncEnabled(for: .publicFolder)
-                                        }
+                                        syncStore.syncEnabled(for: scopeMode)
                                     } label: {
                                         Image(systemName: "arrow.triangle.2.circlepath")
                                             .font(.body)
                                     }
-                                    .disabled(syncStore.isSyncing || visibleEnabledPairs.isEmpty)
-                                } else if selectedSection == .logs && !visibleLogs.isEmpty {
+                                    .disabled(syncStore.isSyncing || scopedEnabledPairs.isEmpty)
+                                } else if selectedSection == .logs && !scopedLogs.isEmpty {
                                     Button(role: .destructive) {
-                                        syncStore.clearLogs(allowPrivateAccess: canSeePrivate)
+                                        syncStore.clearLogs(for: scopeMode)
                                     } label: {
                                         Image(systemName: "trash")
                                             .font(.body)
@@ -126,7 +123,7 @@ struct SyncAndSettingsConsoleView: View {
                         }
                     }
                     .sheet(isPresented: $showAddPairSheet) {
-                        AddEditSyncPairView(existingPair: nil, allowPrivateOption: canSeePrivate)
+                        AddEditSyncPairView(existingPair: nil, scopeMode: scopeMode)
                             .environmentObject(syncStore)
                             .environmentObject(GoogleOAuthService.shared)
                             .environmentObject(lockManager)
@@ -141,14 +138,16 @@ struct SyncAndSettingsConsoleView: View {
 struct SettingsPasscodeVerificationGateView: View {
     @EnvironmentObject private var lockManager: PasscodeLockManager
 
-    let onAuthenticated: (SettingsAccessLevel) -> Void
+    let requiredTier: PasscodeTier
+    let onAuthenticated: () -> Void
     let onCancel: () -> Void
 
     @State private var enteredPin: String = ""
     @State private var errorHint: String? = nil
+    @State private var shakeOffset: CGFloat = 0
 
-    private var maxPinLength: Int {
-        max(lockManager.pinLength, lockManager.isPrivatePasscodeSet ? lockManager.privatePinLength : lockManager.pinLength)
+    private var targetPinLength: Int {
+        requiredTier == .privateLibrary ? lockManager.privatePinLength : lockManager.pinLength
     }
 
     var body: some View {
@@ -169,13 +168,14 @@ struct SettingsPasscodeVerificationGateView: View {
                         .foregroundColor(.white)
 
                     HStack(spacing: 16) {
-                        ForEach(0..<maxPinLength, id: \.self) { idx in
+                        ForEach(0..<targetPinLength, id: \.self) { idx in
                             Circle()
                                 .fill(idx < enteredPin.count ? Color.white : Color.white.opacity(0.2))
                                 .frame(width: 15, height: 15)
                                 .overlay(Circle().stroke(Color.white.opacity(0.55), lineWidth: 1))
                         }
                     }
+                    .offset(x: shakeOffset)
                     .padding(.vertical, 6)
 
                     if let err = errorHint {
@@ -250,29 +250,30 @@ struct SettingsPasscodeVerificationGateView: View {
     }
 
     private func appendDigit(_ d: String) {
-        guard enteredPin.count < maxPinLength else { return }
+        guard enteredPin.count < targetPinLength else { return }
         errorHint = nil
         enteredPin.append(d)
 
-        // Check exact match immediately when length matches Tier-3 or Tier-2
-        if lockManager.isPrivatePasscodeSet && enteredPin.count == lockManager.privatePinLength {
-            if lockManager.matchesPrivatePasscode(enteredPin) {
-                lockManager.markSuccessfulVerification()
-                onAuthenticated(.fullPublicAndPrivate)
-                return
-            }
+        guard enteredPin.count == targetPinLength else { return }
+        let candidate = enteredPin
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            verifyCompletePin(candidate)
+        }
+    }
+
+    private func verifyCompletePin(_ candidate: String) {
+        let matched: Bool
+        switch requiredTier {
+        case .appEntry:
+            matched = lockManager.matchesAppPasscode(candidate)
+        case .privateLibrary:
+            matched = lockManager.matchesPrivatePasscode(candidate)
         }
 
-        if enteredPin.count == lockManager.pinLength {
-            if lockManager.matchesAppPasscode(enteredPin) {
-                lockManager.markSuccessfulVerification()
-                let level: SettingsAccessLevel = lockManager.isPrivatePasscodeSet ? .publicOnly : .fullPublicAndPrivate
-                onAuthenticated(level)
-                return
-            }
-        }
-
-        if enteredPin.count == maxPinLength {
+        if matched {
+            lockManager.markSuccessfulVerification()
+            onAuthenticated()
+        } else {
             enteredPin = ""
             let wiped = lockManager.recordFailedAttemptAndCheckWipe()
             if wiped {
@@ -280,7 +281,18 @@ struct SettingsPasscodeVerificationGateView: View {
                 return
             }
             errorHint = "Passcode không đúng"
-            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            triggerShake()
+        }
+    }
+
+    private func triggerShake() {
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
+        withAnimation(.default) { shakeOffset = -14 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) {
+            withAnimation(.default) { shakeOffset = 14 }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+            withAnimation(.default) { shakeOffset = 0 }
         }
     }
 }
@@ -291,7 +303,7 @@ struct UnifiedSettingsView: View {
     @EnvironmentObject private var googleAuth: GoogleOAuthService
     @EnvironmentObject private var lockManager: PasscodeLockManager
 
-    var allowPrivateAccess: Bool = true
+    let scopeMode: SyncPrivacyMode
     var onClose: (() -> Void)? = nil
     var onRequestAddPair: (() -> Void)? = nil
 
@@ -302,29 +314,70 @@ struct UnifiedSettingsView: View {
     @State private var alertMessage: String? = nil
     @State private var showAlert: Bool = false
 
+    private var isPrivateScope: Bool {
+        scopeMode == .privateVault
+    }
+
     var body: some View {
         Form {
             if let onRequestAddPair = onRequestAddPair {
-                Section(header: Text("Thư mục đồng bộ SMB & Google Drive")) {
+                Section(header: Text(isPrivateScope ? "Thư mục đồng bộ Tab Riêng tư (Mã hoá)" : "Thư mục đồng bộ Tab Thư viện (Công khai)")) {
                     Button {
                         onRequestAddPair()
                     } label: {
-                        Label("Thêm thư mục SMB hoặc Google Drive mới...", systemImage: "plus.circle.fill")
-                            .font(.subheadline.weight(.semibold))
+                        Label(
+                            isPrivateScope
+                                ? "Thêm thư mục Riêng tư (SMB / Google Drive)..."
+                                : "Thêm thư mục Công khai (SMB / Google Drive)...",
+                            systemImage: "plus.circle.fill"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(isPrivateScope ? .purple : .accentColor)
                     }
                     .disabled(syncStore.isSyncing)
                 }
             }
 
             Section(
-                header: Text("Hệ thống Bảo mật 3 Tầng Passcode"),
-                footer: Text("• Tầng 1: Passcode khoá màn hình iPad.\n• Tầng 2: Passcode mở ứng dụng iPadSync (xem Thư viện Công khai).\n• Tầng 3: Passcode độc lập giải mã AES-256 cho Tab Riêng tư.\n• Khẩn cấp: Chạm liên tiếp vào tên Tab 'Thư viện' hoặc 'Riêng tư' trên Header để kích hoạt xoá nhanh hoặc mã hoá ẩn.")
+                header: Text(isPrivateScope ? "Bảo mật Tab Riêng tư (Passcode độc lập)" : "Bảo mật Tab Thư viện (Passcode mở App)"),
+                footer: Text(
+                    isPrivateScope
+                    ? "Passcode của Tab Riêng tư hoàn toàn độc lập với Passcode mở ứng dụng và dùng để bảo vệ kho ảnh/video mã hoá AES-256-GCM."
+                    : "Passcode này dùng để mở ứng dụng và quản lý riêng các thư mục thuộc Tab Thư viện (Công khai)."
+                )
             ) {
+                if isPrivateScope {
+                    Button {
+                        changePinTierSheet = PasscodeTierSheetItem(tier: .privateLibrary)
+                    } label: {
+                        HStack {
+                            Label(
+                                "Đổi Passcode Tab Riêng tư (\(lockManager.privatePinLength) số)",
+                                systemImage: "lock.shield.fill"
+                            )
+                            Spacer()
+                            Text("AES-256")
+                                .font(.caption)
+                                .foregroundColor(.purple)
+                        }
+                    }
+
+                    Toggle("Tự khoá lại Tab Riêng tư khi chuyển về Tab Thư viện", isOn: $lockManager.autoLockPrivateOnTabSwitch)
+
+                    Button {
+                        onClose?()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            lockManager.lockPrivateLibrary()
+                        }
+                    } label: {
+                        Label("Khoá Tab Riêng tư ngay bây giờ", systemImage: "lock.fill")
+                    }
+                } else {
                     Button {
                         changePinTierSheet = PasscodeTierSheetItem(tier: .appEntry)
                     } label: {
                         HStack {
-                            Label("Tầng 2: Đổi Passcode mở App (\(lockManager.pinLength) số)", systemImage: "key.fill")
+                            Label("Đổi Passcode Tab Thư viện (\(lockManager.pinLength) số)", systemImage: "key.fill")
                             Spacer()
                             Text("Đã bật")
                                 .font(.caption)
@@ -332,28 +385,7 @@ struct UnifiedSettingsView: View {
                         }
                     }
 
-                    Toggle("Cho phép dùng \(lockManager.biometricTypeDescription) ở Tầng 2", isOn: $lockManager.biometricsEnabled)
-
-                    if allowPrivateAccess || !lockManager.isPrivatePasscodeSet {
-                        Button {
-                            changePinTierSheet = PasscodeTierSheetItem(tier: .privateLibrary)
-                        } label: {
-                            HStack {
-                                Label(
-                                    lockManager.isPrivatePasscodeSet
-                                        ? "Tầng 3: Đổi Passcode Thư viện Riêng tư (\(lockManager.privatePinLength) số)"
-                                        : "Tầng 3: Thiết lập Passcode Thư viện Riêng tư",
-                                    systemImage: "lock.shield.fill"
-                                )
-                                Spacer()
-                                Text(lockManager.isPrivatePasscodeSet ? "Đã mã hoá" : "Chưa đặt")
-                                    .font(.caption)
-                                    .foregroundColor(lockManager.isPrivatePasscodeSet ? .purple : .orange)
-                            }
-                        }
-
-                        Toggle("Tự khoá lại Tab Riêng tư ngay khi chuyển về Tab Công khai", isOn: $lockManager.autoLockPrivateOnTabSwitch)
-                    }
+                    Toggle("Cho phép dùng \(lockManager.biometricTypeDescription) khi mở App", isOn: $lockManager.biometricsEnabled)
 
                     Button {
                         onClose?()
@@ -364,140 +396,143 @@ struct UnifiedSettingsView: View {
                         Label("Khoá toàn bộ ứng dụng ngay bây giờ", systemImage: "lock.fill")
                     }
                 }
+            }
 
-                Section(
-                    header: Text("Cơ chế Khẩn cấp (Nhấn Tab & Nhập sai Passcode)"),
-                    footer: Text("• Bộ đếm số lần nhập sai Passcode tự động reset về 0 sau 7 ngày.\n• Nếu chọn 'Mã hoá và ẩn', dữ liệu và đường dẫn sẽ biến mất khỏi ứng dụng; gõ đúng Password mã hoá riêng của thư mục vào ô Tìm kiếm ở tab tương ứng ('Thư viện' hoặc 'Riêng tư') để khôi phục.")
-                ) {
-                    Stepper(
-                        "Nhấn liên tiếp vào Tab: \(lockManager.tabEmergencyTapLimit) lần",
-                        value: $lockManager.tabEmergencyTapLimit,
-                        in: 2...5
-                    )
+            Section(
+                header: Text("Cơ chế Khẩn cấp (Nhấn Tab & Nhập sai Passcode)"),
+                footer: Text("• Bộ đếm số lần nhập sai Passcode tự động reset về 0 sau 7 ngày.\n• Nếu chọn 'Mã hoá và ẩn', dữ liệu và đường dẫn của tab sẽ biến mất khỏi ứng dụng; gõ đúng Password mã hoá riêng của thư mục vào ô Tìm kiếm ở đúng tab đó để khôi phục.")
+            ) {
+                Stepper(
+                    "Nhấn liên tiếp vào Tab: \(lockManager.tabEmergencyTapLimit) lần",
+                    value: $lockManager.tabEmergencyTapLimit,
+                    in: 2...5
+                )
 
-                    Picker("Khi nhấn đủ vào Tab", selection: $lockManager.tabEmergencyAction) {
-                        ForEach(EmergencySecurityAction.allCases) { act in
-                            Text(act.displayName).tag(act)
-                        }
-                    }
-
-                    Stepper(
-                        "Giới hạn sai Passcode: \(lockManager.maxFailedPasscodeLimit) lần",
-                        value: $lockManager.maxFailedPasscodeLimit,
-                        in: 3...10
-                    )
-
-                    Picker("Khi nhập sai quá giới hạn", selection: $lockManager.failedPasscodeAction) {
-                        ForEach(EmergencySecurityAction.allCases) { act in
-                            Text(act.displayName).tag(act)
-                        }
+                Picker("Khi nhấn đủ vào Tab", selection: $lockManager.tabEmergencyAction) {
+                    ForEach(EmergencySecurityAction.allCases) { act in
+                        Text(act.displayName).tag(act)
                     }
                 }
 
-                UpdateCheckSectionView()
+                Stepper(
+                    "Giới hạn sai Passcode: \(lockManager.maxFailedPasscodeLimit) lần",
+                    value: $lockManager.maxFailedPasscodeLimit,
+                    in: 3...10
+                )
 
-                Section(
-                    header: Text("Tài khoản Google Drive (OAuth 2.0)"),
-                    footer: Text("Nhập Google OAuth Client ID (loại iOS) hoặc mở mục Nâng cao bên dưới để dán Client Secret + Refresh Token có sẵn từ Router R3P.")
-                ) {
-                    HStack {
-                        Image(systemName: googleAuth.isSignedIn ? "checkmark.circle.fill" : "person.crop.circle.badge.exclamationmark")
-                            .foregroundColor(googleAuth.isSignedIn ? .green : .orange)
-                        Text(googleAuth.isSignedIn ? googleAuth.signedInEmail : "Chưa kết nối tài khoản Google")
-                            .fontWeight(.medium)
+                Picker("Khi nhập sai quá giới hạn", selection: $lockManager.failedPasscodeAction) {
+                    ForEach(EmergencySecurityAction.allCases) { act in
+                        Text(act.displayName).tag(act)
                     }
+                }
+            }
 
-                    TextField("Google OAuth Client ID (...apps.googleusercontent.com)", text: $googleAuth.clientId)
+            UpdateCheckSectionView()
+
+            Section(
+                header: Text("Tài khoản Google Drive (OAuth 2.0)"),
+                footer: Text("Nhập Google OAuth Client ID (loại iOS) hoặc mở mục Nâng cao bên dưới để dán Client Secret + Refresh Token có sẵn từ Router R3P.")
+            ) {
+                HStack {
+                    Image(systemName: googleAuth.isSignedIn ? "checkmark.circle.fill" : "person.crop.circle.badge.exclamationmark")
+                        .foregroundColor(googleAuth.isSignedIn ? .green : .orange)
+                    Text(googleAuth.isSignedIn ? googleAuth.signedInEmail : "Chưa kết nối tài khoản Google")
+                        .fontWeight(.medium)
+                }
+
+                TextField("Google OAuth Client ID (...apps.googleusercontent.com)", text: $googleAuth.clientId)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .font(.footnote)
+
+                if googleAuth.isSignedIn {
+                    Button("Đăng xuất Google Drive", role: .destructive) {
+                        googleAuth.signOut()
+                    }
+                } else {
+                    Button {
+                        Task {
+                            do {
+                                try await googleAuth.signInInteractive()
+                            } catch {
+                                alertMessage = error.localizedDescription
+                                showAlert = true
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Image(systemName: "person.badge.key.fill")
+                            Text("Đăng nhập với Google (OAuth PKCE)")
+                        }
+                    }
+                    .disabled(googleAuth.isAuthenticating)
+                }
+
+                DisclosureGroup("Nhập Token thủ công / Desktop Client (Nâng cao)", isExpanded: $showManualTokenSection) {
+                    SecureField("Client Secret (cho Desktop/Web Client)", text: $googleAuth.clientSecret)
+                        .font(.footnote)
+                    TextField("Refresh Token (tuỳ chọn)", text: $manualRefreshToken)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
                         .font(.footnote)
-
-                    if googleAuth.isSignedIn {
-                        Button("Đăng xuất Google Drive", role: .destructive) {
-                            googleAuth.signOut()
-                        }
-                    } else {
-                        Button {
-                            Task {
-                                do {
-                                    try await googleAuth.signInInteractive()
-                                } catch {
-                                    alertMessage = error.localizedDescription
-                                    showAlert = true
-                                }
-                            }
-                        } label: {
-                            HStack {
-                                Image(systemName: "person.badge.key.fill")
-                                Text("Đăng nhập với Google (OAuth PKCE)")
-                            }
-                        }
-                        .disabled(googleAuth.isAuthenticating)
-                    }
-
-                    DisclosureGroup("Nhập Token thủ công / Desktop Client (Nâng cao)", isExpanded: $showManualTokenSection) {
-                        SecureField("Client Secret (cho Desktop/Web Client)", text: $googleAuth.clientSecret)
-                            .font(.footnote)
-                        TextField("Refresh Token (tuỳ chọn)", text: $manualRefreshToken)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .font(.footnote)
-                        TextField("Access Token tạm thời (tuỳ chọn)", text: $manualAccessToken)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .font(.footnote)
-                        Button("Lưu Token thủ công") {
-                            Task {
-                                do {
-                                    try await googleAuth.importManualTokens(
-                                        accessToken: manualAccessToken,
-                                        refreshToken: manualRefreshToken
-                                    )
-                                    manualAccessToken = ""
-                                    manualRefreshToken = ""
-                                    alertMessage = "Đã lưu và xác thực Token Google Drive thành công!"
-                                    showAlert = true
-                                } catch {
-                                    alertMessage = error.localizedDescription
-                                    showAlert = true
-                                }
+                    TextField("Access Token tạm thời (tuỳ chọn)", text: $manualAccessToken)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .font(.footnote)
+                    Button("Lưu Token thủ công") {
+                        Task {
+                            do {
+                                try await googleAuth.importManualTokens(
+                                    accessToken: manualAccessToken,
+                                    refreshToken: manualRefreshToken
+                                )
+                                manualAccessToken = ""
+                                manualRefreshToken = ""
+                                alertMessage = "Đã lưu và xác thực Token Google Drive thành công!"
+                                showAlert = true
+                            } catch {
+                                alertMessage = error.localizedDescription
+                                showAlert = true
                             }
                         }
                     }
                 }
+            }
 
-                Section(
-                    header: Text("Bảo vệ bộ nhớ iPad (Chống tràn dung lượng)"),
-                    footer: Text("Khi dung lượng trống trên iPad giảm xuống chạm mức dự phòng này, quá trình tải thêm tệp mới sẽ tự tạm dừng để máy luôn chạy mượt.")
-                ) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("Giữ trống tối thiểu:")
-                            Spacer()
-                            Text("\(String(format: "%.1f", quotaManager.minimumFreeReserveGB)) GB")
-                                .fontWeight(.bold)
-                                .foregroundColor(.accentColor)
-                        }
-                        Slider(value: $quotaManager.minimumFreeReserveGB, in: 0.5...8.0, step: 0.5)
-                    }
-
+            Section(
+                header: Text("Bảo vệ bộ nhớ iPad (Chống tràn dung lượng)"),
+                footer: Text("Khi dung lượng trống trên iPad giảm xuống chạm mức dự phòng này, quá trình tải thêm tệp mới sẽ tự tạm dừng để máy luôn chạy mượt.")
+            ) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("Dung lượng trống hiện tại")
+                        Text("Giữ trống tối thiểu:")
                         Spacer()
-                        Text(StorageQuotaManager.formatBytes(quotaManager.availableBytes))
-                            .foregroundColor(.secondary)
+                        Text("\(String(format: "%.1f", quotaManager.minimumFreeReserveGB)) GB")
+                            .fontWeight(.bold)
+                            .foregroundColor(.accentColor)
                     }
-
-                    HStack {
-                        Text("Tổng dữ liệu đã đồng bộ")
-                        Spacer()
-                        Text(StorageQuotaManager.formatBytes(quotaManager.appSyncedBytes))
-                            .foregroundColor(.secondary)
-                    }
+                    Slider(value: $quotaManager.minimumFreeReserveGB, in: 0.5...8.0, step: 0.5)
                 }
 
-            Section(header: Text("Tự động hoá")) {
-                Toggle("Tự động đồng bộ Thư viện Công khai khi mở khoá ứng dụng", isOn: $syncStore.autoSyncOnLaunch)
+                HStack {
+                    Text("Dung lượng trống hiện tại")
+                    Spacer()
+                    Text(StorageQuotaManager.formatBytes(quotaManager.availableBytes))
+                        .foregroundColor(.secondary)
+                }
+
+                HStack {
+                    Text(isPrivateScope ? "Dữ liệu đã lưu (Tab Riêng tư)" : "Dữ liệu đã lưu (Tab Thư viện)")
+                    Spacer()
+                    Text(StorageQuotaManager.formatBytes(quotaManager.syncedBytes(for: scopeMode)))
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            if !isPrivateScope {
+                Section(header: Text("Tự động hoá")) {
+                    Toggle("Tự động đồng bộ Tab Thư viện khi mở khoá ứng dụng", isOn: $syncStore.autoSyncOnLaunch)
+                }
             }
         }
         .sheet(item: $changePinTierSheet) { item in

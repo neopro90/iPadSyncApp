@@ -4,7 +4,7 @@ struct SyncPairsView: View {
     @EnvironmentObject private var syncStore: SyncStore
     @EnvironmentObject private var quotaManager: StorageQuotaManager
 
-    var allowPrivateAccess: Bool = true
+    let scopeMode: SyncPrivacyMode
     var onRequestAddPair: (() -> Void)? = nil
 
     @State private var showLocalAddSheet: Bool = false
@@ -12,14 +12,16 @@ struct SyncPairsView: View {
     @State private var pairPendingDelete: SyncPair? = nil
     @State private var showDeleteDialog: Bool = false
 
+    private var isPrivateScope: Bool {
+        scopeMode == .privateVault
+    }
+
     private var visiblePairs: [SyncPair] {
-        syncStore.syncPairs.filter { allowPrivateAccess || $0.privacyMode == .publicFolder }
+        syncStore.syncPairs.filter { $0.privacyMode == scopeMode }
     }
 
     private var shouldShowActiveSyncProgress: Bool {
-        guard syncStore.isSyncing else { return false }
-        if allowPrivateAccess { return true }
-        return syncStore.activePrivacyMode == .publicFolder
+        syncStore.isSyncing && syncStore.activePrivacyMode == scopeMode
     }
 
     private func triggerAddPair() {
@@ -38,17 +40,27 @@ struct SyncPairsView: View {
                 activeSyncSection
             }
 
-            Section(header: Text("Danh sách nguồn đồng bộ (\(visiblePairs.count))")) {
+            Section(
+                header: Text(
+                    isPrivateScope
+                    ? "Nguồn đồng bộ Tab Riêng tư • Mã hoá (\(visiblePairs.count))"
+                    : "Nguồn đồng bộ Tab Thư viện • Công khai (\(visiblePairs.count))"
+                )
+            ) {
                 Button {
                     triggerAddPair()
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
-                            .foregroundColor(.accentColor)
-                        Text("Thêm thư mục SMB hoặc Google Drive...")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.accentColor)
+                            .foregroundColor(isPrivateScope ? .purple : .accentColor)
+                        Text(
+                            isPrivateScope
+                            ? "Thêm thư mục Riêng tư (SMB hoặc Google Drive)..."
+                            : "Thêm thư mục Công khai (SMB hoặc Google Drive)..."
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(isPrivateScope ? .purple : .accentColor)
                         Spacer()
                     }
                     .padding(.vertical, 4)
@@ -78,13 +90,13 @@ struct SyncPairsView: View {
             quotaManager.refresh()
         }
         .sheet(isPresented: $showLocalAddSheet) {
-            AddEditSyncPairView(existingPair: nil, allowPrivateOption: allowPrivateAccess)
+            AddEditSyncPairView(existingPair: nil, scopeMode: scopeMode)
                 .environmentObject(syncStore)
                 .environmentObject(GoogleOAuthService.shared)
                 .environmentObject(PasscodeLockManager.shared)
         }
         .sheet(item: $editingPair) { pair in
-            AddEditSyncPairView(existingPair: pair, allowPrivateOption: allowPrivateAccess)
+            AddEditSyncPairView(existingPair: pair, scopeMode: scopeMode)
                 .environmentObject(syncStore)
                 .environmentObject(GoogleOAuthService.shared)
                 .environmentObject(PasscodeLockManager.shared)
@@ -123,7 +135,7 @@ struct SyncPairsView: View {
                     )
                     .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text("Đã lưu: \(StorageQuotaManager.formatBytes(quotaManager.appSyncedBytes))")
+                    Text("Đã lưu (\(isPrivateScope ? "Riêng tư" : "Thư viện")): \(StorageQuotaManager.formatBytes(quotaManager.syncedBytes(for: scopeMode)))")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -257,7 +269,7 @@ struct SyncPairsView: View {
                 Button {
                     editingPair = pair
                 } label: {
-                    Label("Sửa / Đổi Riêng tư", systemImage: "slider.horizontal.3")
+                    Label("Chỉnh sửa cấu hình", systemImage: "slider.horizontal.3")
                         .font(.caption)
                 }
                 .buttonStyle(.borderless)

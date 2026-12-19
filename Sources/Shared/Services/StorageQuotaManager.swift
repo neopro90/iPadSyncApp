@@ -10,6 +10,12 @@ final class StorageQuotaManager: ObservableObject {
     @Published var totalCapacityBytes: Int64 = 0
     @Published var availableBytes: Int64 = 0
     @Published var appSyncedBytes: Int64 = 0
+    @Published var publicSyncedBytes: Int64 = 0
+    @Published var privateSyncedBytes: Int64 = 0
+
+    func syncedBytes(for mode: SyncPrivacyMode) -> Int64 {
+        mode == .privateVault ? privateSyncedBytes : publicSyncedBytes
+    }
 
     /// Minimum free storage (in GB) to preserve on the iPad. Defaults to 1.5 GB for safety on 32 GB iPads.
     @Published var minimumFreeReserveGB: Double {
@@ -61,9 +67,12 @@ final class StorageQuotaManager: ObservableObject {
         let pubRoot = VaultStorageConfig.publicDocumentsRootURL()
         let privRoot = VaultStorageConfig.privateVaultFoldersRootURL()
         Task.detached(priority: .utility) {
-            let syncedSize = Self.calculateDirectorySize(at: pubRoot) + Self.calculateDirectorySize(at: privRoot)
+            let pubSize = Self.calculateDirectorySize(at: pubRoot)
+            let privSize = Self.calculateDirectorySize(at: privRoot)
             await MainActor.run {
-                self.appSyncedBytes = syncedSize
+                self.publicSyncedBytes = pubSize
+                self.privateSyncedBytes = privSize
+                self.appSyncedBytes = pubSize + privSize
             }
         }
     }

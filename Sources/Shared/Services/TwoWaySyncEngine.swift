@@ -184,11 +184,12 @@ final class SyncStore: ObservableObject {
         return false
     }
 
-    func clearLogs(allowPrivateAccess: Bool = true) {
-        if allowPrivateAccess {
-            syncLogs.removeAll()
-        } else {
+    func clearLogs(for mode: SyncPrivacyMode) {
+        switch mode {
+        case .publicFolder:
             syncLogs.removeAll { !isPrivateLog($0) }
+        case .privateVault:
+            syncLogs.removeAll { isPrivateLog($0) }
         }
         saveLogs()
     }
