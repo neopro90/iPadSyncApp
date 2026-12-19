@@ -415,6 +415,8 @@ struct VaultVideoContainerView: View {
     let bridge: VideoPlaybackCoordinatorBridge
     let onTapCenterToggleChrome: () -> Void
     let onLongPressExtractFrame: () -> Void
+    let onSwipeUpClose: () -> Void
+    let onSwipeDownInfo: () -> Void
 
     @State private var playableURL: URL? = nil
     @State private var tempDecryptedURL: URL? = nil
@@ -427,11 +429,29 @@ struct VaultVideoContainerView: View {
                     videoURL: url,
                     bridge: bridge,
                     onTapCenterToggleChrome: onTapCenterToggleChrome,
-                    onLongPressExtractFrame: onLongPressExtractFrame
+                    onLongPressExtractFrame: onLongPressExtractFrame,
+                    onSwipeUpClose: onSwipeUpClose,
+                    onSwipeDownInfo: onSwipeDownInfo
                 )
             } else {
-                ProgressView("Đang giải mã video...")
-                    .foregroundColor(.white)
+                ZStack {
+                    Color.black.opacity(0.001)
+                    ProgressView("Đang giải mã video...")
+                        .foregroundColor(.white)
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 40)
+                        .onEnded { val in
+                            let dx = val.translation.width
+                            let dy = val.translation.height
+                            guard abs(dy) > abs(dx) * 1.3 else { return }
+                            if dy < -65 {
+                                onSwipeUpClose()
+                            } else if dy > 65 {
+                                onSwipeDownInfo()
+                            }
+                        }
+                )
             }
         }
         .onAppear {
@@ -469,11 +489,15 @@ struct FullScreenVideoPlayerRepresentable: UIViewControllerRepresentable {
     let bridge: VideoPlaybackCoordinatorBridge
     let onTapCenterToggleChrome: () -> Void
     let onLongPressExtractFrame: () -> Void
+    let onSwipeUpClose: () -> Void
+    let onSwipeDownInfo: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onTapCenterToggleChrome: onTapCenterToggleChrome,
-            onLongPressExtractFrame: onLongPressExtractFrame
+            onLongPressExtractFrame: onLongPressExtractFrame,
+            onSwipeUpClose: onSwipeUpClose,
+            onSwipeDownInfo: onSwipeDownInfo
         )
     }
 
@@ -483,7 +507,20 @@ struct FullScreenVideoPlayerRepresentable: UIViewControllerRepresentable {
         controller.player = player
         controller.showsPlaybackControls = true
         context.coordinator.currentURL = videoURL
+        context.coordinator.playerController = controller
         bridge.register(player: player, url: videoURL, for: mediaItem)
+
+        // Vertical swipe UP -> close video; Vertical swipe DOWN -> open Detailed Video Info Sheet
+        let verticalPan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleVerticalPan(_:))
+        )
+        verticalPan.minimumNumberOfTouches = 1
+        verticalPan.maximumNumberOfTouches = 1
+        verticalPan.cancelsTouchesInView = true
+        verticalPan.delegate = context.coordinator
+        context.coordinator.verticalPanRecognizer = verticalPan
+        controller.view.addGestureRecognizer(verticalPan)
 
         // Long-press anywhere on video canvas (above bottom scrubber bar) to freeze & extract exact frame
         let longPress = UILongPressGestureRecognizer(
@@ -492,6 +529,7 @@ struct FullScreenVideoPlayerRepresentable: UIViewControllerRepresentable {
         )
         longPress.minimumPressDuration = 0.42
         longPress.cancelsTouchesInView = false
+        longPress.require(toFail: verticalPan)
         longPress.delegate = context.coordinator
         context.coordinator.longPressRecognizer = longPress
         controller.view.addGestureRecognizer(longPress)
@@ -504,6 +542,7 @@ struct FullScreenVideoPlayerRepresentable: UIViewControllerRepresentable {
         tap.numberOfTapsRequired = 1
         tap.cancelsTouchesInView = false
         tap.require(toFail: longPress)
+        tap.require(toFail: verticalPan)
         tap.delegate = context.coordinator
         context.coordinator.tapRecognizer = tap
         controller.view.addGestureRecognizer(tap)
@@ -514,8 +553,13 @@ struct FullScreenVideoPlayerRepresentable: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
         context.coordinator.onTapCenterToggleChrome = onTapCenterToggleChrome
         context.coordinator.onLongPressExtractFrame = onLongPressExtractFrame
+        context.coordinator.onSwipeUpClose = onSwipeUpClose
+        context.coordinator.onSwipeDownInfo = onSwipeDownInfo
+        context.coordinator.playerController = uiViewController
         if context.coordinator.currentURL != videoURL {
             uiViewController.player?.pause()
+            uiViewController.view.transform = .identity
+            uiViewController.view.alpha = 1.0
             let newPlayer = AVPlayer(url: videoURL)
             uiViewController.player = newPlayer
             context.coordinator.currentURL = videoURL
@@ -525,24 +569,46 @@ struct FullScreenVideoPlayerRepresentable: UIViewControllerRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var currentURL: URL?
+        weak var playerController: AVPlayerViewController?
         var onTapCenterToggleChrome: () -> Void
         var onLongPressExtractFrame: () -> Void
+        var onSwipeUpClose: () -> Void
+        var onSwipeDownInfo: () -> Void
+        weak var verticalPanRecognizer: UIPanGestureRecognizer?
         weak var longPressRecognizer: UILongPressGestureRecognizer?
         weak var tapRecognizer: UITapGestureRecognizer?
 
         init(
             onTapCenterToggleChrome: @escaping () -> Void,
-            onLongPressExtractFrame: @escaping () -> Void
+            onLongPressExtractFrame: @escaping () -> Void,
+            onSwipeUpClose: @escaping () -> Void,
+            onSwipeDownInfo: @escaping () -> Void
         ) {
             self.onTapCenterToggleChrome = onTapCenterToggleChrome
             self.onLongPressExtractFrame = onLongPressExtractFrame
+            self.onSwipeUpClose = onSwipeUpClose
+            self.onSwipeDownInfo = onSwipeDownInfo
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === verticalPanRecognizer,
+                  let pan = verticalPanRecognizer,
+                  let hostView = pan.view else {
+                return true
+            }
+            let vel = pan.velocity(in: hostView)
+            // Strictly vertical swipe so horizontal paging between items & scrubber sliders remain untouched
+            return abs(vel.y) > abs(vel.x) * 1.35 && abs(vel.y) > 55
         }
 
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            true
+            if gestureRecognizer === verticalPanRecognizer || otherGestureRecognizer === verticalPanRecognizer {
+                return false
+            }
+            return true
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -555,6 +621,56 @@ struct FullScreenVideoPlayerRepresentable: UIViewControllerRepresentable {
                 return false
             }
             return true
+        }
+
+        @objc func handleVerticalPan(_ pan: UIPanGestureRecognizer) {
+            guard let hostView = pan.view else { return }
+            let translation = pan.translation(in: hostView.superview ?? hostView)
+            let velocity = pan.velocity(in: hostView.superview ?? hostView)
+            let dy = translation.y
+
+            switch pan.state {
+            case .changed:
+                if dy < 0 {
+                    let progress = min(1.0, abs(dy) / 260.0)
+                    let scale = 1.0 - (progress * 0.12)
+                    hostView.transform = CGAffineTransform(translationX: translation.x * 0.2, y: dy * 0.72)
+                        .scaledBy(x: scale, y: scale)
+                    hostView.alpha = max(0.35, 1.0 - progress * 0.55)
+                } else {
+                    let damped = min(65.0, dy * 0.36)
+                    hostView.transform = CGAffineTransform(translationX: 0, y: damped)
+                    hostView.alpha = 1.0
+                }
+
+            case .ended, .cancelled:
+                if pan.state == .ended && (dy < -70 || velocity.y < -650) && dy < 15 {
+                    playerController?.player?.pause()
+                    UIView.animate(withDuration: 0.16, animations: {
+                        hostView.transform = CGAffineTransform(translationX: 0, y: -hostView.bounds.height * 0.42)
+                            .scaledBy(x: 0.85, y: 0.85)
+                        hostView.alpha = 0.0
+                    }, completion: { _ in
+                        self.onSwipeUpClose()
+                    })
+                } else if pan.state == .ended && (dy > 65 || velocity.y > 650) && dy > -15 {
+                    playerController?.player?.pause()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.82, initialSpringVelocity: 0, options: []) {
+                        hostView.transform = .identity
+                        hostView.alpha = 1.0
+                    }
+                    self.onSwipeDownInfo()
+                } else {
+                    UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.82, initialSpringVelocity: 0, options: []) {
+                        hostView.transform = .identity
+                        hostView.alpha = 1.0
+                    }
+                }
+
+            default:
+                break
+            }
         }
 
         @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
@@ -634,6 +750,15 @@ struct FullScreenMediaPagerView: View {
                                     },
                                     onLongPressExtractFrame: {
                                         triggerVideoFrameMenu(for: media)
+                                    },
+                                    onSwipeUpClose: {
+                                        isSlideshowPlaying = false
+                                        videoBridge.pauseAllExcept(itemKey: nil)
+                                        presentationMode.wrappedValue.dismiss()
+                                    },
+                                    onSwipeDownInfo: {
+                                        isSlideshowPlaying = false
+                                        infoSheetItem = media
                                     }
                                 )
                                 .ignoresSafeArea()
