@@ -35,12 +35,14 @@ struct AddEditSyncPairView: View {
     @State private var smbPassword: String = ""
     @State private var smbShareName: String = ""
     @State private var smbSubpath: String = ""
+    @State private var smbSelectedSubfolders: [String] = []
     @State private var discoveredShares: [String] = []
     @State private var isLoadingShares: Bool = false
 
     // Google Drive fields
     @State private var driveFolderId: String = "root"
     @State private var driveFolderName: String = "My Drive"
+    @State private var driveSelectedSubfolders: [GoogleDriveSubfolderTarget] = []
 
     // Sheets & Alerts
     @State private var showSMBFolderPicker: Bool = false
@@ -61,7 +63,8 @@ struct AddEditSyncPairView: View {
             shareName: smbShareName,
             remoteSubpath: smbSubpath,
             username: smbUsername,
-            isGuest: smbIsGuest
+            isGuest: smbIsGuest,
+            selectedSubfolders: smbSelectedSubfolders.isEmpty ? nil : smbSelectedSubfolders
         )
     }
 
@@ -200,27 +203,38 @@ struct AddEditSyncPairView: View {
                 SMBFolderPickerView(
                     config: currentSMBConfig,
                     password: smbPassword
-                ) { chosenSubpath in
-                    self.smbSubpath = chosenSubpath
+                ) { chosenParentSubpath, chosenChildSubfolders in
+                    self.smbSubpath = chosenParentSubpath
+                    self.smbSelectedSubfolders = chosenChildSubfolders
                     if localFolderName.isEmpty {
-                        let suggested = chosenSubpath.split(separator: "/").last.map(String.init) ?? smbShareName
+                        let suggested = chosenParentSubpath.split(separator: "/").last.map(String.init) ?? smbShareName
                         self.localFolderName = SyncPair.sanitizeFolderName(suggested)
                     }
                     if title.isEmpty {
-                        self.title = chosenSubpath.isEmpty ? "SMB \(smbShareName)" : "SMB \(chosenSubpath)"
+                        if !chosenChildSubfolders.isEmpty {
+                            let base = chosenParentSubpath.isEmpty ? smbShareName : chosenParentSubpath
+                            self.title = "SMB \(base) (\(chosenChildSubfolders.count) mục)"
+                        } else {
+                            self.title = chosenParentSubpath.isEmpty ? "SMB \(smbShareName)" : "SMB \(chosenParentSubpath)"
+                        }
                     }
                 }
             }
             .sheet(isPresented: $showDriveFolderPicker) {
-                GoogleDriveFolderPickerView { chosenId, chosenPath in
+                GoogleDriveFolderPickerView(initialSelectedSubfolders: driveSelectedSubfolders) { chosenId, chosenPath, chosenChildren in
                     self.driveFolderId = chosenId
                     self.driveFolderName = chosenPath
+                    self.driveSelectedSubfolders = chosenChildren
                     let leaf = chosenPath.split(separator: "/").last?.trimmingCharacters(in: .whitespaces) ?? "GoogleDrive"
                     if localFolderName.isEmpty {
                         self.localFolderName = SyncPair.sanitizeFolderName(leaf)
                     }
                     if title.isEmpty {
-                        self.title = "Drive - \(leaf)"
+                        if !chosenChildren.isEmpty {
+                            self.title = "Drive - \(leaf) (\(chosenChildren.count) mục)"
+                        } else {
+                            self.title = "Drive - \(leaf)"
+                        }
                     }
                 }
             }
@@ -310,10 +324,30 @@ struct AddEditSyncPairView: View {
             } label: {
                 HStack {
                     Image(systemName: "folder.badge.gearshape")
-                    Text("Duyệt chọn thư mục trực tiếp trên SMB...")
+                    Text("Duyệt chọn thư mục trực tiếp trên SMB (nhấn giữ chọn nhiều)...")
                 }
             }
             .disabled(smbHost.trimmingCharacters(in: .whitespaces).isEmpty || smbShareName.trimmingCharacters(in: .whitespaces).isEmpty)
+
+            if !smbSelectedSubfolders.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Chỉ đồng bộ \(smbSelectedSubfolders.count) thư mục con đã chọn:")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.accentColor)
+                        Spacer()
+                        Button("Bỏ lọc") {
+                            smbSelectedSubfolders.removeAll()
+                        }
+                        .font(.caption)
+                        .foregroundColor(.red)
+                    }
+                    Text(smbSelectedSubfolders.joined(separator: " • "))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 4)
+            }
         }
     }
 
@@ -359,10 +393,30 @@ struct AddEditSyncPairView: View {
             } label: {
                 HStack {
                     Image(systemName: "folder.fill.badge.person.crop")
-                    Text("Duyệt chọn thư mục trên Google Drive...")
+                    Text("Duyệt chọn thư mục trên Google Drive (nhấn giữ chọn nhiều)...")
                 }
             }
             .disabled(!googleAuth.isSignedIn)
+
+            if !driveSelectedSubfolders.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Chỉ đồng bộ \(driveSelectedSubfolders.count) thư mục con đã chọn:")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.blue)
+                        Spacer()
+                        Button("Bỏ lọc") {
+                            driveSelectedSubfolders.removeAll()
+                        }
+                        .font(.caption)
+                        .foregroundColor(.red)
+                    }
+                    Text(driveSelectedSubfolders.map(\.folderName).joined(separator: " • "))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 4)
+            }
 
             HStack {
                 Text("Folder ID")
@@ -398,6 +452,7 @@ struct AddEditSyncPairView: View {
             smbDomain = smb.domain
             smbShareName = smb.shareName
             smbSubpath = smb.remoteSubpath
+            smbSelectedSubfolders = smb.selectedSubfolders ?? []
             smbUsername = smb.username
             smbIsGuest = smb.isGuest
             smbPassword = SMBClientService.loadPassword(for: p.id)
@@ -406,6 +461,7 @@ struct AddEditSyncPairView: View {
         if let gd = p.driveConfig {
             driveFolderId = gd.folderId
             driveFolderName = gd.folderName
+            driveSelectedSubfolders = gd.selectedSubfolders ?? []
         }
     }
 
@@ -488,7 +544,13 @@ struct AddEditSyncPairView: View {
             removeLocalCopyAfterPhotosImport: false,
             isEnabled: isEnabled,
             smbConfig: provider == .smb ? currentSMBConfig : nil,
-            driveConfig: provider == .googleDrive ? GoogleDriveFolderConfig(folderId: driveFolderId, folderName: driveFolderName) : nil,
+            driveConfig: provider == .googleDrive
+                ? GoogleDriveFolderConfig(
+                    folderId: driveFolderId,
+                    folderName: driveFolderName,
+                    selectedSubfolders: driveSelectedSubfolders.isEmpty ? nil : driveSelectedSubfolders
+                )
+                : nil,
             lastSyncDate: existingPair?.lastSyncDate,
             lastSyncSummary: existingPair?.lastSyncSummary,
             lastSyncSucceeded: existingPair?.lastSyncSucceeded

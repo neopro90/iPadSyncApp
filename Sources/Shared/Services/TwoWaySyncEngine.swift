@@ -612,7 +612,8 @@ final class SyncStore: ObservableObject {
                 smbSession = s
             case .googleDrive:
                 let folderId = pair.driveConfig?.folderId ?? "root"
-                driveSession = GoogleDriveSession(rootFolderId: folderId)
+                let selectedSubs = pair.driveConfig?.selectedSubfolders ?? []
+                driveSession = GoogleDriveSession(rootFolderId: folderId, selectedSubfolders: selectedSubs)
             }
         } catch {
             let msg = error.localizedDescription
@@ -646,7 +647,8 @@ final class SyncStore: ObservableObject {
         let localMap = Self.scanLocalDirectory(
             rootURL: localRoot,
             isPrivateVault: pair.privacyMode == .privateVault,
-            ignoreSystemJunk: pair.ignoreSystemJunk
+            ignoreSystemJunk: pair.ignoreSystemJunk,
+            allowedTopSubfolders: pair.allowedTopLevelSubfolders
         )
         let remoteMap: [String: RemoteItem]
         do {
@@ -680,6 +682,13 @@ final class SyncStore: ObservableObject {
         }
 
         var manifest = SyncManifest.load(for: pair.id)
+        if let allowedTop = pair.allowedTopLevelSubfolders {
+            // Prune manifest entries belonging to deselected sibling folders so they are ignored instead of treated as deleted!
+            manifest.entries = manifest.entries.filter { relKey, _ in
+                guard let firstSeg = relKey.split(separator: "/").first.map(String.init) else { return false }
+                return allowedTop.contains(firstSeg)
+            }
+        }
         var allPathsSet = Set(localMap.keys)
         allPathsSet.formUnion(remoteMap.keys)
         allPathsSet.formUnion(manifest.entries.keys)
@@ -1279,7 +1288,8 @@ final class SyncStore: ObservableObject {
     nonisolated static func scanLocalDirectory(
         rootURL: URL,
         isPrivateVault: Bool = false,
-        ignoreSystemJunk: Bool
+        ignoreSystemJunk: Bool,
+        allowedTopSubfolders: Set<String>? = nil
     ) -> [String: LocalFileEntry] {
         var map: [String: LocalFileEntry] = [:]
         let standardizedRoot = rootURL.standardizedFileURL.path
@@ -1312,6 +1322,13 @@ final class SyncStore: ObservableObject {
             var rel = String(fullPath.dropFirst(standardizedRoot.count))
             rel = RemoteItem.normalizeRelativePath(rel)
             guard !rel.isEmpty else { continue }
+
+            if let allowedTop = allowedTopSubfolders {
+                guard let firstSeg = rel.split(separator: "/").first.map(String.init),
+                      allowedTop.contains(firstSeg) else {
+                    continue
+                }
+            }
 
             let logicalSize = isPrivateVault
                 ? VaultCryptoService.shared.logicalPlaintextSize(of: itemURL)

@@ -21,12 +21,20 @@ final class GoogleDriveSession: @unchecked Sendable {
     static let folderMimeType = "application/vnd.google-apps.folder"
 
     let rootFolderId: String
+    let selectedSubfolders: [GoogleDriveSubfolderTarget]
     private var folderIdCache: [String: String] = [:]
 
-    init(rootFolderId: String) {
+    init(rootFolderId: String, selectedSubfolders: [GoogleDriveSubfolderTarget] = []) {
         let trimmed = rootFolderId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.rootFolderId = trimmed.isEmpty ? "root" : trimmed
+        self.selectedSubfolders = selectedSubfolders
         self.folderIdCache[""] = self.rootFolderId
+        for sub in selectedSubfolders {
+            let safeName = sub.folderName.replacingOccurrences(of: "/", with: "_")
+            if !safeName.isEmpty {
+                self.folderIdCache[safeName] = sub.folderId
+            }
+        }
     }
 
     private func accessToken() async throws -> String {
@@ -101,12 +109,27 @@ final class GoogleDriveSession: @unchecked Sendable {
     func scanRemoteTree(ignoreSystemJunk: Bool) async throws -> [String: RemoteItem] {
         var results: [String: RemoteItem] = [:]
         folderIdCache[""] = rootFolderId
-        try await walkFolder(
-            folderId: rootFolderId,
-            relativeDir: "",
-            ignoreSystemJunk: ignoreSystemJunk,
-            into: &results
-        )
+
+        if !selectedSubfolders.isEmpty {
+            for sub in selectedSubfolders {
+                let safeName = sub.folderName.replacingOccurrences(of: "/", with: "_")
+                guard !safeName.isEmpty else { continue }
+                folderIdCache[safeName] = sub.folderId
+                try await walkFolder(
+                    folderId: sub.folderId,
+                    relativeDir: safeName,
+                    ignoreSystemJunk: ignoreSystemJunk,
+                    into: &results
+                )
+            }
+        } else {
+            try await walkFolder(
+                folderId: rootFolderId,
+                relativeDir: "",
+                ignoreSystemJunk: ignoreSystemJunk,
+                into: &results
+            )
+        }
         return results
     }
 

@@ -75,10 +75,12 @@ struct UpdateCheckSectionView: View {
                         Label("Cài cập nhật trực tiếp qua AltStore", systemImage: "iphone.and.arrow.forward")
                     }
 
-                    Button {
-                        updater.installViaTrollStore()
-                    } label: {
-                        Label("Cài trực tiếp qua TrollStore (iPadOS 15–17.0)", systemImage: "checkmark.seal.fill")
+                    if updater.supportsTrollStore {
+                        Button {
+                            updater.installViaTrollStore()
+                        } label: {
+                            Label("Cài trực tiếp qua TrollStore (iPadOS 15–17.0)", systemImage: "checkmark.seal.fill")
+                        }
                     }
 
                     Button {

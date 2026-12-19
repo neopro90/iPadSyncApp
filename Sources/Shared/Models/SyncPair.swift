@@ -113,6 +113,8 @@ struct SMBConnectionConfig: Codable, Equatable, Sendable {
     var remoteSubpath: String
     var username: String
     var isGuest: Bool
+    /// Optional whitelist of immediate child folder names inside `remoteSubpath` chosen via long-press multi-select.
+    var selectedSubfolders: [String]?
 
     init(
         host: String = "",
@@ -121,7 +123,8 @@ struct SMBConnectionConfig: Codable, Equatable, Sendable {
         shareName: String = "",
         remoteSubpath: String = "",
         username: String = "",
-        isGuest: Bool = false
+        isGuest: Bool = false,
+        selectedSubfolders: [String]? = nil
     ) {
         self.host = host
         self.port = port
@@ -130,6 +133,10 @@ struct SMBConnectionConfig: Codable, Equatable, Sendable {
         self.remoteSubpath = RemoteItem.normalizeRelativePath(remoteSubpath)
         self.username = username
         self.isGuest = isGuest
+        let cleanedSubs = selectedSubfolders?
+            .map { RemoteItem.normalizeRelativePath($0) }
+            .filter { !$0.isEmpty }
+        self.selectedSubfolders = (cleanedSubs?.isEmpty == false) ? cleanedSubs : nil
     }
 
     var normalizedServerURL: URL? {
@@ -151,22 +158,40 @@ struct SMBConnectionConfig: Codable, Equatable, Sendable {
 
     var displayPath: String {
         let sub = RemoteItem.normalizeRelativePath(remoteSubpath)
-        if sub.isEmpty {
-            return "\\\\\(host)\\\(shareName)"
+        let base = sub.isEmpty
+            ? "\\\\\(host)\\\(shareName)"
+            : "\\\\\(host)\\\(shareName)\\\(sub.replacingOccurrences(of: "/", with: "\\"))"
+        if let selected = selectedSubfolders, !selected.isEmpty {
+            let preview = selected.prefix(3).joined(separator: ", ")
+            let suffix = selected.count > 3 ? ", ..." : ""
+            return "\(base) [\(selected.count) thư mục: \(preview)\(suffix)]"
         }
-        return "\\\\\(host)\\\(shareName)\\\(sub.replacingOccurrences(of: "/", with: "\\"))"
+        return base
     }
+}
+
+struct GoogleDriveSubfolderTarget: Codable, Equatable, Hashable, Identifiable, Sendable {
+    var id: String { folderId }
+    var folderId: String
+    var folderName: String
 }
 
 struct GoogleDriveFolderConfig: Codable, Equatable, Sendable {
     var folderId: String
     var folderName: String
+    /// Optional whitelist of immediate child folders inside `folderId` chosen via long-press multi-select.
+    var selectedSubfolders: [GoogleDriveSubfolderTarget]?
 
-    init(folderId: String = "root", folderName: String = "My Drive") {
+    init(
+        folderId: String = "root",
+        folderName: String = "My Drive",
+        selectedSubfolders: [GoogleDriveSubfolderTarget]? = nil
+    ) {
         let trimmedId = folderId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
         self.folderId = trimmedId.isEmpty ? "root" : trimmedId
         self.folderName = trimmedName.isEmpty ? "My Drive" : trimmedName
+        self.selectedSubfolders = (selectedSubfolders?.isEmpty == false) ? selectedSubfolders : nil
     }
 }
 
@@ -289,7 +314,24 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
             return smbConfig?.displayPath ?? "SMB"
         case .googleDrive:
             let name = driveConfig?.folderName ?? "My Drive"
+            if let subs = driveConfig?.selectedSubfolders, !subs.isEmpty {
+                let preview = subs.prefix(3).map(\.folderName).joined(separator: ", ")
+                let suffix = subs.count > 3 ? ", ..." : ""
+                return "Google Drive / \(name) [\(subs.count) thư mục: \(preview)\(suffix)]"
+            }
             return "Google Drive / \(name)"
+        }
+    }
+
+    /// Set of top-level subfolder names allowed when selective multi-folder sync is active; nil means sync entire target root.
+    var allowedTopLevelSubfolders: Set<String>? {
+        switch provider {
+        case .smb:
+            guard let subs = smbConfig?.selectedSubfolders, !subs.isEmpty else { return nil }
+            return Set(subs.map { RemoteItem.normalizeRelativePath($0) })
+        case .googleDrive:
+            guard let subs = driveConfig?.selectedSubfolders, !subs.isEmpty else { return nil }
+            return Set(subs.map { $0.folderName.replacingOccurrences(of: "/", with: "_") })
         }
     }
 

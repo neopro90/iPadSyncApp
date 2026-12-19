@@ -118,7 +118,24 @@ final class SMBConnectedSession: @unchecked Sendable {
     func scanRemoteTree(ignoreSystemJunk: Bool) async throws -> [String: RemoteItem] {
         try await ensureRootDirectoryExists()
         var results: [String: RemoteItem] = [:]
-        try await walkDirectory(relativeDir: "", ignoreSystemJunk: ignoreSystemJunk, into: &results)
+
+        if let selectedSubs = config.selectedSubfolders, !selectedSubs.isEmpty {
+            for sub in selectedSubs {
+                let cleanSub = RemoteItem.normalizeRelativePath(sub)
+                guard !cleanSub.isEmpty else { continue }
+                let fullSubPath = fullSharePath(for: cleanSub)
+                if (try? await manager.attributesOfItem(atPath: fullSubPath)) != nil {
+                    ensuredRemoteDirs.insert(fullSubPath)
+                    try await walkDirectory(
+                        relativeDir: cleanSub,
+                        ignoreSystemJunk: ignoreSystemJunk,
+                        into: &results
+                    )
+                }
+            }
+        } else {
+            try await walkDirectory(relativeDir: "", ignoreSystemJunk: ignoreSystemJunk, into: &results)
+        }
         return results
     }
 

@@ -119,7 +119,15 @@ final class GitHubUpdateService: ObservableObject {
         return UIApplication.shared.canOpenURL(url)
     }
 
+    var supportsTrollStore: Bool {
+        ProcessInfo.processInfo.operatingSystemVersion.majorVersion <= 17
+    }
+
     func installViaSideStore() {
+        guard canOpenScheme("sidestore") else {
+            lastCheckMessage = "iPad của bạn chưa cài ứng dụng SideStore. Trên iPadOS 18, bạn có thể cài thêm SideStore.ipa 1 lần qua Sideloadly để tự cập nhật trực tiếp trên iPad, hoặc chạy CapNhat_Tu_GitHub.bat trên máy tính."
+            return
+        }
         guard let ipaURL = matchingAsset?.browser_download_url,
               let encoded = ipaURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let deepLink = URL(string: "sidestore://install?url=\(encoded)") else { return }
@@ -127,6 +135,10 @@ final class GitHubUpdateService: ObservableObject {
     }
 
     func installViaAltStore() {
+        guard canOpenScheme("altstore") else {
+            lastCheckMessage = "iPad của bạn chưa cài AltStore. Vui lòng dùng SideStore hoặc cập nhật qua Sideloadly trên máy tính."
+            return
+        }
         guard let ipaURL = matchingAsset?.browser_download_url,
               let encoded = ipaURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let deepLink = URL(string: "altstore://install?url=\(encoded)") else { return }
@@ -134,6 +146,10 @@ final class GitHubUpdateService: ObservableObject {
     }
 
     func installViaTrollStore() {
+        guard canOpenScheme("apple-magnifier") else {
+            lastCheckMessage = "Thiết bị này không có TrollStore."
+            return
+        }
         guard let ipaURL = matchingAsset?.browser_download_url,
               let encoded = ipaURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let deepLink = URL(string: "apple-magnifier://install?url=\(encoded)") else { return }
