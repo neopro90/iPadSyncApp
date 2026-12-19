@@ -28,6 +28,8 @@
 	<true/>
 	<key>UISupportsDocumentBrowser</key>
 	<false/>
+	<key>UIViewControllerBasedStatusBarAppearance</key>
+	<true/>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Sử dụng Face ID / Touch ID để mở khoá nhanh kho ảnh riêng tư iPadSync.</string>
 	<key>NSLocalNetworkUsageDescription</key>
