@@ -27,7 +27,8 @@ struct iPadSyncApp: App {
                             if !didTriggerAutoSyncAfterUnlock {
                                 didTriggerAutoSyncAfterUnlock = true
                                 if syncStore.autoSyncOnLaunch {
-                                    syncStore.syncAllEnabled()
+                                    // Only auto-sync Public library on initial Tier-2 unlock so Private Vault names are never scanned or exposed!
+                                    syncStore.syncEnabled(for: .publicFolder)
                                 }
                             }
                         }

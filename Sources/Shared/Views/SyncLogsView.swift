@@ -3,56 +3,49 @@ import SwiftUI
 struct SyncLogsView: View {
     @EnvironmentObject private var syncStore: SyncStore
 
+    var allowPrivateAccess: Bool = true
+
+    private var visibleLogs: [SyncRunRecord] {
+        syncStore.syncLogs.filter { allowPrivateAccess || !syncStore.isPrivateLog($0) }
+    }
+
     var body: some View {
-        NavigationView {
-            List {
-                if syncStore.syncLogs.isEmpty {
-                    Text("Chưa có lịch sử phiên đồng bộ nào.")
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(syncStore.syncLogs) { run in
-                        NavigationLink(destination: SyncRunDetailView(record: run)) {
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack {
-                                    Image(systemName: run.succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                        .foregroundColor(run.succeeded ? .green : .orange)
-                                    Text(run.pairTitle)
-                                        .font(.headline)
-                                    Spacer()
-                                    Text(run.provider.shortName)
-                                        .font(.caption2)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.accentColor.opacity(0.15))
-                                        .cornerRadius(4)
-                                }
-
-                                Text(run.summaryMessage)
-                                    .font(.subheadline)
-                                    .foregroundColor(.primary)
-
-                                Text("\(run.finishedAt.formatted(date: .abbreviated, time: .standard)) • Tải về \(StorageQuotaManager.formatBytes(run.bytesDownloaded)) • Đẩy lên \(StorageQuotaManager.formatBytes(run.bytesUploaded))")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+        List {
+            if visibleLogs.isEmpty {
+                Text("Chưa có lịch sử phiên đồng bộ nào.")
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(visibleLogs) { run in
+                    NavigationLink(destination: SyncRunDetailView(record: run)) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack {
+                                Image(systemName: run.succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .foregroundColor(run.succeeded ? .green : .orange)
+                                Text(run.pairTitle)
+                                    .font(.headline)
+                                Spacer()
+                                Text(run.provider.shortName)
+                                    .font(.caption2)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.15))
+                                    .cornerRadius(4)
                             }
-                            .padding(.vertical, 4)
+
+                            Text(run.summaryMessage)
+                                .font(.subheadline)
+                                .foregroundColor(.primary)
+
+                            Text("\(run.finishedAt.formatted(date: .abbreviated, time: .standard)) • Tải về \(StorageQuotaManager.formatBytes(run.bytesDownloaded)) • Đẩy lên \(StorageQuotaManager.formatBytes(run.bytesUploaded))")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
                         }
-                    }
-                }
-            }
-            .listStyle(InsetGroupedListStyle())
-            .navigationTitle("Nhật ký đồng bộ")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    if !syncStore.syncLogs.isEmpty {
-                        Button("Xoá nhật ký", role: .destructive) {
-                            syncStore.clearLogs()
-                        }
+                        .padding(.vertical, 4)
                     }
                 }
             }
         }
-        .navigationViewStyle(StackNavigationViewStyle())
+        .listStyle(InsetGroupedListStyle())
     }
 }
 

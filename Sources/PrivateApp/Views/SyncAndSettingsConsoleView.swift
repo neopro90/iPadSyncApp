@@ -12,11 +12,22 @@ enum SettingsAccessLevel {
     case fullPublicAndPrivate
 }
 
+enum SettingsConsoleSection: String, CaseIterable, Identifiable {
+    case syncSources = "Đồng bộ"
+    case securityAndSettings = "Cài đặt"
+    case logs = "Nhật ký"
+
+    var id: String { rawValue }
+}
+
 struct SyncAndSettingsConsoleView: View {
+    @EnvironmentObject private var syncStore: SyncStore
     @EnvironmentObject private var lockManager: PasscodeLockManager
     @Environment(\.presentationMode) private var presentationMode
 
     @State private var accessLevel: SettingsAccessLevel = .locked
+    @State private var selectedSection: SettingsConsoleSection = .syncSources
+    @State private var showAddPairSheet: Bool = false
 
     var body: some View {
         Group {
@@ -31,37 +42,97 @@ struct SyncAndSettingsConsoleView: View {
                 )
             } else {
                 let canSeePrivate = (accessLevel == .fullPublicAndPrivate)
-                TabView {
-                    SyncPairsView(
-                        allowPrivateAccess: canSeePrivate,
-                        onClose: {
-                            presentationMode.wrappedValue.dismiss()
-                        }
-                    )
-                    .tabItem {
-                        Label("Đồng bộ", systemImage: "arrow.triangle.2.circlepath.circle.fill")
-                    }
-
-                    UnifiedSettingsView(
-                        allowPrivateAccess: canSeePrivate,
-                        onClose: {
-                            presentationMode.wrappedValue.dismiss()
-                        }
-                    )
-                    .tabItem {
-                        Label("Bảo mật & Update", systemImage: "lock.shield.fill")
-                    }
-
-                    LocalFileBrowserView()
-                        .tabItem {
-                            Label("Tệp Công khai", systemImage: "folder.fill")
-                        }
-
-                    SyncLogsView()
-                        .tabItem {
-                            Label("Nhật ký", systemImage: "clock.arrow.circlepath")
-                        }
+                let visibleEnabledPairs = syncStore.syncPairs.filter {
+                    $0.isEnabled && (canSeePrivate || $0.privacyMode == .publicFolder)
                 }
+                let visibleLogs = syncStore.syncLogs.filter {
+                    canSeePrivate || !syncStore.isPrivateLog($0)
+                }
+
+                NavigationView {
+                    Group {
+                        switch selectedSection {
+                        case .syncSources:
+                            SyncPairsView(
+                                allowPrivateAccess: canSeePrivate,
+                                onRequestAddPair: {
+                                    showAddPairSheet = true
+                                }
+                            )
+                        case .securityAndSettings:
+                            UnifiedSettingsView(
+                                allowPrivateAccess: canSeePrivate,
+                                onClose: {
+                                    presentationMode.wrappedValue.dismiss()
+                                },
+                                onRequestAddPair: {
+                                    showAddPairSheet = true
+                                }
+                            )
+                        case .logs:
+                            SyncLogsView(allowPrivateAccess: canSeePrivate)
+                        }
+                    }
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarLeading) {
+                            Button("Đóng") {
+                                presentationMode.wrappedValue.dismiss()
+                            }
+                        }
+
+                        ToolbarItem(placement: .principal) {
+                            Picker("Mục cài đặt", selection: $selectedSection) {
+                                ForEach(SettingsConsoleSection.allCases) { sec in
+                                    Text(sec.rawValue).tag(sec)
+                                }
+                            }
+                            .pickerStyle(SegmentedPickerStyle())
+                            .frame(width: 265)
+                        }
+
+                        ToolbarItem(placement: .navigationBarTrailing) {
+                            HStack(spacing: 14) {
+                                if selectedSection == .syncSources {
+                                    Button {
+                                        if canSeePrivate {
+                                            syncStore.syncAllEnabled()
+                                        } else {
+                                            syncStore.syncEnabled(for: .publicFolder)
+                                        }
+                                    } label: {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                            .font(.body)
+                                    }
+                                    .disabled(syncStore.isSyncing || visibleEnabledPairs.isEmpty)
+                                } else if selectedSection == .logs && !visibleLogs.isEmpty {
+                                    Button(role: .destructive) {
+                                        syncStore.clearLogs(allowPrivateAccess: canSeePrivate)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.body)
+                                            .foregroundColor(.red)
+                                    }
+                                }
+
+                                Button {
+                                    showAddPairSheet = true
+                                } label: {
+                                    Image(systemName: "plus")
+                                        .font(.body.weight(.semibold))
+                                }
+                                .disabled(syncStore.isSyncing)
+                            }
+                        }
+                    }
+                    .sheet(isPresented: $showAddPairSheet) {
+                        AddEditSyncPairView(existingPair: nil, allowPrivateOption: canSeePrivate)
+                            .environmentObject(syncStore)
+                            .environmentObject(GoogleOAuthService.shared)
+                            .environmentObject(lockManager)
+                    }
+                }
+                .navigationViewStyle(StackNavigationViewStyle())
             }
         }
     }
@@ -222,6 +293,7 @@ struct UnifiedSettingsView: View {
 
     var allowPrivateAccess: Bool = true
     var onClose: (() -> Void)? = nil
+    var onRequestAddPair: (() -> Void)? = nil
 
     @State private var changePinTierSheet: PasscodeTierSheetItem? = nil
     @State private var manualAccessToken: String = ""
@@ -231,12 +303,23 @@ struct UnifiedSettingsView: View {
     @State private var showAlert: Bool = false
 
     var body: some View {
-        NavigationView {
-            Form {
-                Section(
-                    header: Text("Hệ thống Bảo mật 3 Tầng Passcode"),
-                    footer: Text("• Tầng 1: Passcode khoá màn hình iPad.\n• Tầng 2: Passcode mở ứng dụng iPadSync (xem Thư viện Công khai).\n• Tầng 3: Passcode độc lập giải mã AES-256 cho Tab Thư viện Riêng tư.\n• Khẩn cấp: Chạm 3 lần liên tiếp vào tên Tab dưới đáy để xoá tức thì toàn bộ dữ liệu và đường dẫn của Tab đó.")
-                ) {
+        Form {
+            if let onRequestAddPair = onRequestAddPair {
+                Section(header: Text("Thư mục đồng bộ SMB & Google Drive")) {
+                    Button {
+                        onRequestAddPair()
+                    } label: {
+                        Label("Thêm thư mục SMB hoặc Google Drive mới...", systemImage: "plus.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(syncStore.isSyncing)
+                }
+            }
+
+            Section(
+                header: Text("Hệ thống Bảo mật 3 Tầng Passcode"),
+                footer: Text("• Tầng 1: Passcode khoá màn hình iPad.\n• Tầng 2: Passcode mở ứng dụng iPadSync (xem Thư viện Công khai).\n• Tầng 3: Passcode độc lập giải mã AES-256 cho Tab Riêng tư.\n• Khẩn cấp: Chạm liên tiếp vào tên Tab 'Thư viện' hoặc 'Riêng tư' trên Header để kích hoạt xoá nhanh hoặc mã hoá ẩn.")
+            ) {
                     Button {
                         changePinTierSheet = PasscodeTierSheetItem(tier: .appEntry)
                     } label: {
@@ -413,33 +496,20 @@ struct UnifiedSettingsView: View {
                     }
                 }
 
-                Section(header: Text("Tự động hoá")) {
-                    Toggle("Tự động đồng bộ ngầm khi mở khoá ứng dụng", isOn: $syncStore.autoSyncOnLaunch)
-                }
-            }
-            .navigationTitle("Bảo mật, Update & Cài đặt")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    if let onClose = onClose {
-                        Button("Đóng") {
-                            onClose()
-                        }
-                    }
-                }
-            }
-            .sheet(item: $changePinTierSheet) { item in
-                ChangePasscodeSheetView(tier: item.tier)
-                    .environmentObject(lockManager)
-            }
-            .alert(isPresented: $showAlert) {
-                Alert(
-                    title: Text("Thông báo"),
-                    message: Text(alertMessage ?? ""),
-                    dismissButton: .default(Text("Đóng"))
-                )
+            Section(header: Text("Tự động hoá")) {
+                Toggle("Tự động đồng bộ Thư viện Công khai khi mở khoá ứng dụng", isOn: $syncStore.autoSyncOnLaunch)
             }
         }
-        .navigationViewStyle(StackNavigationViewStyle())
+        .sheet(item: $changePinTierSheet) { item in
+            ChangePasscodeSheetView(tier: item.tier)
+                .environmentObject(lockManager)
+        }
+        .alert(isPresented: $showAlert) {
+            Alert(
+                title: Text("Thông báo"),
+                message: Text(alertMessage ?? ""),
+                dismissButton: .default(Text("Đóng"))
+            )
+        }
     }
 }

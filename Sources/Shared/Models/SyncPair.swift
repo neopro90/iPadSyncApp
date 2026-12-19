@@ -126,17 +126,99 @@ struct SMBConnectionConfig: Codable, Equatable, Sendable {
         isGuest: Bool = false,
         selectedSubfolders: [String]? = nil
     ) {
+        let parsed = SMBConnectionConfig.cleanShareAndSubpath(rawShare: shareName, rawSubpath: remoteSubpath)
         self.host = host
         self.port = port
         self.domain = domain
-        self.shareName = shareName
-        self.remoteSubpath = RemoteItem.normalizeRelativePath(remoteSubpath)
+        self.shareName = parsed.share
+        self.remoteSubpath = parsed.subpath
         self.username = username
         self.isGuest = isGuest
         let cleanedSubs = selectedSubfolders?
             .map { RemoteItem.normalizeRelativePath($0) }
             .filter { !$0.isEmpty }
         self.selectedSubfolders = (cleanedSubs?.isEmpty == false) ? cleanedSubs : nil
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case host, port, domain, shareName, remoteSubpath, username, isGuest, selectedSubfolders
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawHost = try c.decode(String.self, forKey: .host)
+        let rawPort = try c.decodeIfPresent(Int.self, forKey: .port) ?? 445
+        let rawDomain = try c.decodeIfPresent(String.self, forKey: .domain) ?? ""
+        let rawShare = try c.decode(String.self, forKey: .shareName)
+        let rawSub = try c.decodeIfPresent(String.self, forKey: .remoteSubpath) ?? ""
+        let rawUser = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
+        let rawGuest = try c.decodeIfPresent(Bool.self, forKey: .isGuest) ?? false
+        let rawSelected = try c.decodeIfPresent([String].self, forKey: .selectedSubfolders)
+        self.init(
+            host: rawHost,
+            port: rawPort,
+            domain: rawDomain,
+            shareName: rawShare,
+            remoteSubpath: rawSub,
+            username: rawUser,
+            isGuest: rawGuest,
+            selectedSubfolders: rawSelected
+        )
+    }
+
+    /// Smartly normalizes user input such as `shareName = "Share", remoteSubpath = "Share/Image"` or `shareName = "Share/Image"`
+    /// into `(share: "Share", subpath: "Image")` so AMSMB2 never looks for `Share/Share/Image` or gets stuck at `Share`.
+    static func cleanShareAndSubpath(rawShare: String, rawSubpath: String) -> (share: String, subpath: String) {
+        let normalizedShareInput = RemoteItem.normalizeRelativePath(rawShare)
+        var share = normalizedShareInput
+        var extraPrefixFromShare = ""
+
+        if normalizedShareInput.contains("/") {
+            let parts = normalizedShareInput.split(separator: "/").map(String.init)
+            if let first = parts.first {
+                share = first
+                if parts.count > 1 {
+                    extraPrefixFromShare = parts.dropFirst().joined(separator: "/")
+                }
+            }
+        }
+
+        var sub = RemoteItem.normalizeRelativePath(rawSubpath)
+        // Strip Linux router mount prefix like "/mnt/sda1/Share/Image" if pasted directly
+        if sub.lowercased().hasPrefix("mnt/") && !share.isEmpty {
+            let segs = sub.split(separator: "/").map(String.init)
+            if let shareIdx = segs.firstIndex(where: { $0.caseInsensitiveCompare(share) == .orderedSame }) {
+                sub = segs.dropFirst(shareIdx + 1).joined(separator: "/")
+            }
+        }
+
+        // Strip redundant leading "<ShareName>/" when user wrote "Share/Image" inside the Subfolder field of Share "Share"
+        if !share.isEmpty {
+            let lowerSub = sub.lowercased()
+            let lowerSharePrefix = share.lowercased() + "/"
+            if lowerSub.hasPrefix(lowerSharePrefix) {
+                sub = String(sub.dropFirst(lowerSharePrefix.count))
+                sub = RemoteItem.normalizeRelativePath(sub)
+            } else if lowerSub == share.lowercased() {
+                sub = ""
+            }
+        }
+
+        if !extraPrefixFromShare.isEmpty {
+            sub = sub.isEmpty ? extraPrefixFromShare : "\(extraPrefixFromShare)/\(sub)"
+        }
+
+        return (share, sub)
+    }
+
+    /// Clean human-readable target path starting from Share name, e.g. `"Share/Image"` or `"Share"`.
+    var shortTargetPath: String {
+        let cleanShare = shareName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sub = RemoteItem.normalizeRelativePath(remoteSubpath)
+        if cleanShare.isEmpty {
+            return sub.isEmpty ? "SMB" : sub
+        }
+        return sub.isEmpty ? cleanShare : "\(cleanShare)/\(sub)"
     }
 
     var normalizedServerURL: URL? {
@@ -306,6 +388,22 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         try c.encodeIfPresent(lastSyncDate, forKey: .lastSyncDate)
         try c.encodeIfPresent(lastSyncSummary, forKey: .lastSyncSummary)
         try c.encodeIfPresent(lastSyncSucceeded, forKey: .lastSyncSucceeded)
+    }
+
+    /// Accurate label shown during scanning so an SMB subfolder like `Share/Image` never displays just `"Share"`.
+    var displayScanTarget: String {
+        if provider == .smb, let smb = smbConfig {
+            let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let shareOnly = smb.shareName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !smb.remoteSubpath.isEmpty &&
+                (trimmedTitle.isEmpty ||
+                 trimmedTitle.caseInsensitiveCompare(shareOnly) == .orderedSame ||
+                 trimmedTitle.caseInsensitiveCompare("SMB \(shareOnly)") == .orderedSame ||
+                 trimmedTitle.caseInsensitiveCompare("SMB_\(shareOnly)") == .orderedSame) {
+                return smb.shortTargetPath
+            }
+        }
+        return title
     }
 
     var remoteDescription: String {

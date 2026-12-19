@@ -57,10 +57,21 @@ struct SMBFolderPickerView: View {
                         Text(err)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal)
-                        Button("Thử lại") {
-                            loadCurrentFolder()
+                        HStack(spacing: 12) {
+                            Button("Thử lại") {
+                                loadCurrentFolder()
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            if !pathStack.isEmpty {
+                                Button("Về gốc \(config.shareName)") {
+                                    exitMultiSelect()
+                                    pathStack.removeAll()
+                                    loadCurrentFolder()
+                                }
+                                .buttonStyle(.bordered)
+                            }
                         }
-                        .buttonStyle(.borderedProminent)
                     }
                     Spacer()
                 } else {
@@ -74,7 +85,7 @@ struct SMBFolderPickerView: View {
                                     HStack {
                                         Image(systemName: "checkmark.circle.fill")
                                             .foregroundColor(.green)
-                                        Text(currentSubpath.isEmpty ? "Đồng bộ toàn bộ Share (\(config.shareName))" : "Đồng bộ toàn bộ thư mục này (\(currentSubpath))")
+                                        Text(currentSubpath.isEmpty ? "Đồng bộ toàn bộ Share (\(config.shareName))" : "Đồng bộ toàn bộ thư mục \(config.shareName)/\(currentSubpath)")
                                             .fontWeight(.semibold)
                                     }
                                 }

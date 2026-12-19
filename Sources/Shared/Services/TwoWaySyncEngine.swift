@@ -24,6 +24,7 @@ final class SyncStore: ObservableObject {
 
     @Published private(set) var isSyncing: Bool = false
     @Published private(set) var activePairId: UUID? = nil
+    @Published private(set) var activePrivacyMode: SyncPrivacyMode? = nil
     @Published private(set) var statusMessage: String = "Sẵn sàng đồng bộ"
     @Published private(set) var completedSteps: Int = 0
     @Published private(set) var totalSteps: Int = 0
@@ -119,7 +120,24 @@ final class SyncStore: ObservableObject {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let decoded = try? decoder.decode([SyncPair].self, from: data) {
-            self.syncPairs = decoded
+            var upgraded = false
+            self.syncPairs = decoded.map { pair in
+                var p = pair
+                if p.provider == .smb, let smb = p.smbConfig, !smb.remoteSubpath.isEmpty {
+                    let trimmed = p.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let shareOnly = smb.shareName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.caseInsensitiveCompare(shareOnly) == .orderedSame ||
+                        trimmed.caseInsensitiveCompare("SMB \(shareOnly)") == .orderedSame ||
+                        trimmed.caseInsensitiveCompare("SMB_\(shareOnly)") == .orderedSame {
+                        p.title = "SMB \(smb.shortTargetPath)"
+                        upgraded = true
+                    }
+                }
+                return p
+            }
+            if upgraded {
+                savePairs()
+            }
         }
     }
 
@@ -155,8 +173,22 @@ final class SyncStore: ObservableObject {
         }
     }
 
-    func clearLogs() {
-        syncLogs.removeAll()
+    func isPrivateLog(_ record: SyncRunRecord) -> Bool {
+        if let explicitMode = record.privacyMode {
+            return explicitMode == .privateVault
+        }
+        if let matchedPair = syncPairs.first(where: { $0.id == record.pairId }) {
+            return matchedPair.privacyMode == .privateVault
+        }
+        return false
+    }
+
+    func clearLogs(allowPrivateAccess: Bool = true) {
+        if allowPrivateAccess {
+            syncLogs.removeAll()
+        } else {
+            syncLogs.removeAll { !isPrivateLog($0) }
+        }
         saveLogs()
     }
 
@@ -370,6 +402,13 @@ final class SyncStore: ObservableObject {
         runSyncQueue(pairs: targets)
     }
 
+    func syncEnabled(for mode: SyncPrivacyMode) {
+        guard !isSyncing else { return }
+        let targets = syncPairs.filter { $0.isEnabled && $0.privacyMode == mode }
+        guard !targets.isEmpty else { return }
+        runSyncQueue(pairs: targets)
+    }
+
     func syncSingle(_ pair: SyncPair) {
         guard !isSyncing else { return }
         runSyncQueue(pairs: [pair])
@@ -386,12 +425,14 @@ final class SyncStore: ObservableObject {
                 UIApplication.shared.isIdleTimerDisabled = false
                 self.isSyncing = false
                 self.activePairId = nil
+                self.activePrivacyMode = nil
                 self.activeTask = nil
                 StorageQuotaManager.shared.refresh()
                 NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
             }
 
             self.activePairId = pair.id
+            self.activePrivacyMode = pair.privacyMode
             self.statusMessage = "Đang kiểm tra quyền truy cập ứng dụng Ảnh..."
             let auth = await PhotoLibraryImporter.ensureReadWriteAccess()
             guard auth == .authorized || auth == .limited else {
@@ -399,8 +440,9 @@ final class SyncStore: ObservableObject {
                 let rec = SyncRunRecord(
                     id: UUID(),
                     pairId: pair.id,
-                    pairTitle: pair.title,
+                    pairTitle: pair.displayScanTarget,
                     provider: pair.provider,
+                    privacyMode: pair.privacyMode,
                     startedAt: Date(),
                     finishedAt: Date(),
                     downloadedCount: 0,
@@ -497,8 +539,9 @@ final class SyncStore: ObservableObject {
             let rec = SyncRunRecord(
                 id: UUID(),
                 pairId: pair.id,
-                pairTitle: pair.title,
+                pairTitle: pair.displayScanTarget,
                 provider: pair.provider,
+                privacyMode: pair.privacyMode,
                 startedAt: startedAt,
                 finishedAt: Date(),
                 downloadedCount: importedCount,
@@ -534,6 +577,7 @@ final class SyncStore: ObservableObject {
                 UIApplication.shared.isIdleTimerDisabled = false
                 self.isSyncing = false
                 self.activePairId = nil
+                self.activePrivacyMode = nil
                 self.activeTask = nil
                 StorageQuotaManager.shared.refresh()
                 NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
@@ -542,9 +586,10 @@ final class SyncStore: ObservableObject {
             for pair in pairs {
                 if Task.isCancelled { break }
                 self.activePairId = pair.id
+                self.activePrivacyMode = pair.privacyMode
                 self.completedSteps = 0
                 self.totalSteps = 0
-                self.statusMessage = "Đang quét \(pair.title)..."
+                self.statusMessage = "Đang quét \(pair.displayScanTarget)..."
 
                 let record = await executeSync(for: pair, reserveBytes: reserveBytes)
                 self.syncLogs.insert(record, at: 0)
@@ -621,8 +666,9 @@ final class SyncStore: ObservableObject {
             return SyncRunRecord(
                 id: UUID(),
                 pairId: pair.id,
-                pairTitle: pair.title,
+                pairTitle: pair.displayScanTarget,
                 provider: pair.provider,
+                privacyMode: pair.privacyMode,
                 startedAt: startedAt,
                 finishedAt: Date(),
                 downloadedCount: 0,
@@ -665,8 +711,9 @@ final class SyncStore: ObservableObject {
             return SyncRunRecord(
                 id: UUID(),
                 pairId: pair.id,
-                pairTitle: pair.title,
+                pairTitle: pair.displayScanTarget,
                 provider: pair.provider,
+                privacyMode: pair.privacyMode,
                 startedAt: startedAt,
                 finishedAt: Date(),
                 downloadedCount: 0,
@@ -836,8 +883,9 @@ final class SyncStore: ObservableObject {
             return SyncRunRecord(
                 id: UUID(),
                 pairId: pair.id,
-                pairTitle: pair.title,
+                pairTitle: pair.displayScanTarget,
                 provider: pair.provider,
+                privacyMode: pair.privacyMode,
                 startedAt: startedAt,
                 finishedAt: Date(),
                 downloadedCount: 0,
@@ -1243,8 +1291,9 @@ final class SyncStore: ObservableObject {
         return SyncRunRecord(
             id: UUID(),
             pairId: pair.id,
-            pairTitle: pair.title,
+            pairTitle: pair.displayScanTarget,
             provider: pair.provider,
+            privacyMode: pair.privacyMode,
             startedAt: startedAt,
             finishedAt: Date(),
             downloadedCount: downloadedCount,

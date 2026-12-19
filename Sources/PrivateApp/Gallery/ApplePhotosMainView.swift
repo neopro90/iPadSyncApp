@@ -60,6 +60,10 @@ struct ApplePhotosMainView: View {
         activeVaultTab == .publicTab ? hasPublicCloakedData : hasPrivateCloakedData
     }
 
+    private var activeTabPrivacyMode: SyncPrivacyMode {
+        activeVaultTab == .privateTab ? .privateVault : .publicFolder
+    }
+
     private var activeSearchBinding: Binding<String> {
         activeVaultTab == .publicTab ? $publicSearchText : $privateSearchText
     }
@@ -206,7 +210,7 @@ struct ApplePhotosMainView: View {
                             Button {
                                 triggerQuickSync()
                             } label: {
-                                if syncStore.isSyncing {
+                                if syncStore.isSyncing && syncStore.activePrivacyMode == activeTabPrivacyMode {
                                     ProgressView()
                                         .scaleEffect(0.85)
                                         .frame(width: 28, height: 32)
@@ -366,11 +370,13 @@ struct ApplePhotosMainView: View {
 
     private func triggerQuickSync() {
         guard !syncStore.isSyncing else { return }
-        let enabledPairs = syncStore.syncPairs.filter(\.isEnabled)
-        if enabledPairs.isEmpty {
-            let msg = syncStore.syncPairs.isEmpty
-                ? "Chưa có thư mục đồng bộ nào trong Cài đặt"
-                : "Các thư mục đồng bộ hiện đang tạm tắt"
+        let mode = activeTabPrivacyMode
+        let tabPairs = syncStore.syncPairs.filter { $0.privacyMode == mode }
+        let enabledTabPairs = tabPairs.filter(\.isEnabled)
+        if enabledTabPairs.isEmpty {
+            let msg = tabPairs.isEmpty
+                ? "Chưa có thư mục đồng bộ nào cho tab này trong Cài đặt"
+                : "Các thư mục đồng bộ của tab này đang tạm tắt"
             headerToastMessage = msg
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
                 if headerToastMessage == msg {
@@ -380,7 +386,7 @@ struct ApplePhotosMainView: View {
             return
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        syncStore.syncAllEnabled()
+        syncStore.syncEnabled(for: mode)
     }
 
     private func attemptInstantSearchPasswordRestore() {
@@ -554,10 +560,14 @@ struct SingleVaultGalleryPaneView: View {
         }
     }
 
+    private var panePrivacyMode: SyncPrivacyMode {
+        isPrivateVaultPane ? .privateVault : .publicFolder
+    }
+
     var body: some View {
         ZStack {
             VStack(spacing: 0) {
-                if syncStore.isSyncing {
+                if syncStore.isSyncing && syncStore.activePrivacyMode == panePrivacyMode {
                     HStack(spacing: 8) {
                         ProgressView()
                             .scaleEffect(0.8)

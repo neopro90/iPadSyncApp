@@ -67,6 +67,7 @@ struct SyncRunRecord: Identifiable, Codable, Sendable {
     var pairId: UUID
     var pairTitle: String
     var provider: SyncProviderType
+    var privacyMode: SyncPrivacyMode? = nil
     var startedAt: Date
     var finishedAt: Date
     var downloadedCount: Int

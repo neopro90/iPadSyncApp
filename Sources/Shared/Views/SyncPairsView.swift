@@ -5,9 +5,9 @@ struct SyncPairsView: View {
     @EnvironmentObject private var quotaManager: StorageQuotaManager
 
     var allowPrivateAccess: Bool = true
-    var onClose: (() -> Void)? = nil
+    var onRequestAddPair: (() -> Void)? = nil
 
-    @State private var showAddSheet: Bool = false
+    @State private var showLocalAddSheet: Bool = false
     @State private var editingPair: SyncPair? = nil
     @State private var pairPendingDelete: SyncPair? = nil
     @State private var showDeleteDialog: Bool = false
@@ -16,106 +16,100 @@ struct SyncPairsView: View {
         syncStore.syncPairs.filter { allowPrivateAccess || $0.privacyMode == .publicFolder }
     }
 
+    private var shouldShowActiveSyncProgress: Bool {
+        guard syncStore.isSyncing else { return false }
+        if allowPrivateAccess { return true }
+        return syncStore.activePrivacyMode == .publicFolder
+    }
+
+    private func triggerAddPair() {
+        if let onRequestAddPair = onRequestAddPair {
+            onRequestAddPair()
+        } else {
+            showLocalAddSheet = true
+        }
+    }
+
     var body: some View {
-        NavigationView {
-            List {
-                storageHeaderSection
+        List {
+            storageHeaderSection
 
-                if syncStore.isSyncing {
-                    activeSyncSection
-                }
+            if shouldShowActiveSyncProgress {
+                activeSyncSection
+            }
 
-                Section(header: Text("Danh sách nguồn đồng bộ (\(visiblePairs.count))")) {
-                    if visiblePairs.isEmpty {
-                        VStack(alignment: .center, spacing: 12) {
-                            Image(systemName: "arrow.triangle.2.circlepath.icloud")
-                                .font(.system(size: 42))
-                                .foregroundColor(.accentColor)
-                            Text("Chưa có thư mục đồng bộ nào")
-                                .font(.headline)
-                            Text("Thêm thư mục từ máy chủ SMB (Windows/NAS/Router R3P) hoặc Google Drive. Mỗi thư mục có thể chọn chế độ Riêng tư (ẩn hoàn toàn khỏi Ảnh & Tệp của Apple) hoặc Công khai (đưa thẳng vào Ảnh của Apple).")
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                                .multilineTextAlignment(.center)
-                            Button {
-                                showAddSheet = true
-                            } label: {
-                                Label("Thêm thư mục đầu tiên", systemImage: "plus.circle.fill")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .padding(.top, 4)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 20)
-                    } else {
-                        ForEach(visiblePairs) { pair in
-                            syncPairRow(pair)
-                        }
+            Section(header: Text("Danh sách nguồn đồng bộ (\(visiblePairs.count))")) {
+                Button {
+                    triggerAddPair()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title3)
+                            .foregroundColor(.accentColor)
+                        Text("Thêm thư mục SMB hoặc Google Drive...")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.accentColor)
+                        Spacer()
                     }
+                    .padding(.vertical, 4)
                 }
-            }
-            .listStyle(InsetGroupedListStyle())
-            .navigationTitle("Nguồn Đồng bộ SMB & Drive")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    if let onClose = onClose {
-                        Button("Đóng") {
-                            onClose()
-                        }
-                    }
-                }
+                .disabled(syncStore.isSyncing)
 
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button {
-                        syncStore.syncAllEnabled()
-                    } label: {
-                        Label("Đồng bộ tất cả", systemImage: "arrow.triangle.2.circlepath")
+                if visiblePairs.isEmpty {
+                    VStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "arrow.triangle.2.circlepath.icloud")
+                            .font(.system(size: 38))
+                            .foregroundColor(.secondary.opacity(0.65))
+                        Text("Chưa có thư mục đồng bộ nào")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.secondary)
                     }
-                    .disabled(syncStore.isSyncing || syncStore.syncPairs.filter(\.isEnabled).isEmpty)
-
-                    Button {
-                        showAddSheet = true
-                    } label: {
-                        Label("Thêm", systemImage: "plus")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+                } else {
+                    ForEach(visiblePairs) { pair in
+                        syncPairRow(pair)
                     }
-                    .disabled(syncStore.isSyncing)
-                }
-            }
-            .refreshable {
-                quotaManager.refresh()
-            }
-            .sheet(isPresented: $showAddSheet) {
-                AddEditSyncPairView(existingPair: nil, allowPrivateOption: allowPrivateAccess)
-                    .environmentObject(PasscodeLockManager.shared)
-            }
-            .sheet(item: $editingPair) { pair in
-                AddEditSyncPairView(existingPair: pair, allowPrivateOption: allowPrivateAccess)
-                    .environmentObject(PasscodeLockManager.shared)
-            }
-            .confirmationDialog(
-                "Xoá cấu hình đồng bộ \"\(pairPendingDelete?.title ?? "")\"?",
-                isPresented: $showDeleteDialog,
-                titleVisibility: .visible
-            ) {
-                Button("Chỉ xoá cấu hình (giữ lại ảnh đã tải)") {
-                    if let p = pairPendingDelete {
-                        syncStore.deletePair(p, removeLocalFiles: false)
-                    }
-                    pairPendingDelete = nil
-                }
-                Button("Xoá cả cấu hình và toàn bộ ảnh đã tải", role: .destructive) {
-                    if let p = pairPendingDelete {
-                        syncStore.deletePair(p, removeLocalFiles: true)
-                    }
-                    pairPendingDelete = nil
-                }
-                Button("Huỷ", role: .cancel) {
-                    pairPendingDelete = nil
                 }
             }
         }
-        .navigationViewStyle(StackNavigationViewStyle())
+        .listStyle(InsetGroupedListStyle())
+        .refreshable {
+            quotaManager.refresh()
+        }
+        .sheet(isPresented: $showLocalAddSheet) {
+            AddEditSyncPairView(existingPair: nil, allowPrivateOption: allowPrivateAccess)
+                .environmentObject(syncStore)
+                .environmentObject(GoogleOAuthService.shared)
+                .environmentObject(PasscodeLockManager.shared)
+        }
+        .sheet(item: $editingPair) { pair in
+            AddEditSyncPairView(existingPair: pair, allowPrivateOption: allowPrivateAccess)
+                .environmentObject(syncStore)
+                .environmentObject(GoogleOAuthService.shared)
+                .environmentObject(PasscodeLockManager.shared)
+        }
+        .confirmationDialog(
+            "Xoá cấu hình đồng bộ \"\(pairPendingDelete?.displayScanTarget ?? "")\"?",
+            isPresented: $showDeleteDialog,
+            titleVisibility: .visible
+        ) {
+            Button("Chỉ xoá cấu hình (giữ lại ảnh đã tải)") {
+                if let p = pairPendingDelete {
+                    syncStore.deletePair(p, removeLocalFiles: false)
+                }
+                pairPendingDelete = nil
+            }
+            Button("Xoá cả cấu hình và toàn bộ ảnh đã tải", role: .destructive) {
+                if let p = pairPendingDelete {
+                    syncStore.deletePair(p, removeLocalFiles: true)
+                }
+                pairPendingDelete = nil
+            }
+            Button("Huỷ", role: .cancel) {
+                pairPendingDelete = nil
+            }
+        }
     }
 
     private var storageHeaderSection: some View {
@@ -186,7 +180,7 @@ struct SyncPairsView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text(pair.title)
+                        Text(pair.displayScanTarget)
                             .font(.headline)
 
                         HStack(spacing: 3) {

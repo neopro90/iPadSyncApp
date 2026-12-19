@@ -204,18 +204,26 @@ struct AddEditSyncPairView: View {
                     config: currentSMBConfig,
                     password: smbPassword
                 ) { chosenParentSubpath, chosenChildSubfolders in
+                    let oldShareSanitized = SyncPair.sanitizeFolderName(self.smbShareName)
                     self.smbSubpath = chosenParentSubpath
                     self.smbSelectedSubfolders = chosenChildSubfolders
-                    if localFolderName.isEmpty {
-                        let suggested = chosenParentSubpath.split(separator: "/").last.map(String.init) ?? smbShareName
-                        self.localFolderName = SyncPair.sanitizeFolderName(suggested)
+                    let targetLabel = self.currentSMBConfig.shortTargetPath
+                    let suggestedLeaf: String
+                    if chosenChildSubfolders.count == 1, let onlyChild = chosenChildSubfolders.first {
+                        suggestedLeaf = onlyChild
+                    } else {
+                        suggestedLeaf = chosenParentSubpath.split(separator: "/").last.map(String.init) ?? self.smbShareName
                     }
-                    if title.isEmpty {
+                    if localFolderName.isEmpty || localFolderName.caseInsensitiveCompare(oldShareSanitized) == .orderedSame {
+                        self.localFolderName = SyncPair.sanitizeFolderName(suggestedLeaf)
+                    }
+                    if title.isEmpty ||
+                        title.caseInsensitiveCompare(self.smbShareName) == .orderedSame ||
+                        title.caseInsensitiveCompare("SMB \(self.smbShareName)") == .orderedSame {
                         if !chosenChildSubfolders.isEmpty {
-                            let base = chosenParentSubpath.isEmpty ? smbShareName : chosenParentSubpath
-                            self.title = "SMB \(base) (\(chosenChildSubfolders.count) mục)"
+                            self.title = "SMB \(targetLabel) (\(chosenChildSubfolders.count) mục)"
                         } else {
-                            self.title = chosenParentSubpath.isEmpty ? "SMB \(smbShareName)" : "SMB \(chosenParentSubpath)"
+                            self.title = "SMB \(targetLabel)"
                         }
                     }
                 }
@@ -280,7 +288,7 @@ struct AddEditSyncPairView: View {
             }
 
             HStack {
-                TextField("Tên Share (ví dụ: Data, Public)", text: $smbShareName)
+                TextField("Tên Share gốc (ví dụ: Share, Data)", text: $smbShareName)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
 
@@ -290,7 +298,7 @@ struct AddEditSyncPairView: View {
                     if isLoadingShares {
                         ProgressView()
                     } else {
-                        Text("Quét Share")
+                        Text("Tìm Share")
                     }
                 }
                 .buttonStyle(.bordered)
@@ -302,32 +310,35 @@ struct AddEditSyncPairView: View {
                     HStack(spacing: 8) {
                         ForEach(discoveredShares, id: \.self) { share in
                             Button(share) {
-                                smbShareName = share
-                                if localFolderName.isEmpty {
-                                    localFolderName = SyncPair.sanitizeFolderName(share)
+                                if smbShareName != share {
+                                    smbShareName = share
+                                    smbSelectedSubfolders.removeAll()
                                 }
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(smbShareName == share ? .blue : .secondary)
+                            .tint(currentSMBConfig.shareName == share ? .blue : .secondary)
                         }
                     }
                     .padding(.vertical, 4)
                 }
             }
 
-            TextField("Thư mục con (để trống nếu lấy cả Share)", text: $smbSubpath)
+            TextField("Thư mục con (ví dụ: Image hoặc Share/Image)", text: $smbSubpath)
                 .autocapitalization(.none)
                 .disableAutocorrection(true)
 
             Button {
+                let normalized = currentSMBConfig
+                smbShareName = normalized.shareName
+                smbSubpath = normalized.remoteSubpath
                 showSMBFolderPicker = true
             } label: {
                 HStack {
                     Image(systemName: "folder.badge.gearshape")
-                    Text("Duyệt chọn thư mục trực tiếp trên SMB (nhấn giữ chọn nhiều)...")
+                    Text("Quét thư mục \(currentSMBConfig.shortTargetPath) (nhấn giữ chọn nhiều)...")
                 }
             }
-            .disabled(smbHost.trimmingCharacters(in: .whitespaces).isEmpty || smbShareName.trimmingCharacters(in: .whitespaces).isEmpty)
+            .disabled(smbHost.trimmingCharacters(in: .whitespaces).isEmpty || currentSMBConfig.shareName.trimmingCharacters(in: .whitespaces).isEmpty)
 
             if !smbSelectedSubfolders.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
@@ -505,30 +516,63 @@ struct AddEditSyncPairView: View {
             }
         }
 
+        let normalizedSMB = currentSMBConfig
         if provider == .smb {
-            guard currentSMBConfig.normalizedServerURL != nil else {
+            guard normalizedSMB.normalizedServerURL != nil else {
                 alertMessage = "Vui lòng nhập địa chỉ IP hoặc Hostname của máy chủ SMB."
                 showAlert = true
                 return
             }
-            guard !smbShareName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                alertMessage = "Vui lòng nhập hoặc quét chọn tên Share trên máy chủ SMB."
+            guard !normalizedSMB.shareName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                alertMessage = "Vui lòng nhập hoặc tìm chọn tên Share trên máy chủ SMB."
                 showAlert = true
                 return
             }
         }
 
         let fallbackLocal: String
+        let fallbackTitle: String
         if provider == .smb {
-            let leaf = smbSubpath.split(separator: "/").last.map(String.init) ?? smbShareName
-            fallbackLocal = "SMB_\(leaf)"
+            let leaf: String
+            if let subs = normalizedSMB.selectedSubfolders, subs.count == 1, let only = subs.first {
+                leaf = only
+            } else {
+                leaf = normalizedSMB.remoteSubpath.split(separator: "/").last.map(String.init) ?? normalizedSMB.shareName
+            }
+            fallbackLocal = leaf.isEmpty ? "SMB_Folder" : leaf
+            if let subs = normalizedSMB.selectedSubfolders, !subs.isEmpty {
+                fallbackTitle = "SMB \(normalizedSMB.shortTargetPath) (\(subs.count) mục)"
+            } else {
+                fallbackTitle = "SMB \(normalizedSMB.shortTargetPath)"
+            }
         } else {
             let leaf = driveFolderName.split(separator: "/").last?.trimmingCharacters(in: .whitespaces) ?? "MyDrive"
             fallbackLocal = "Drive_\(leaf)"
+            if !driveSelectedSubfolders.isEmpty {
+                fallbackTitle = "Drive - \(leaf) (\(driveSelectedSubfolders.count) mục)"
+            } else {
+                fallbackTitle = "Drive - \(leaf)"
+            }
         }
 
-        let finalLocal = SyncPair.sanitizeFolderName(localFolderName.isEmpty ? fallbackLocal : localFolderName)
-        let finalTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? finalLocal : title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUserLocal = localFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldReplaceShareOnlyLocal = (
+            provider == .smb &&
+            !normalizedSMB.remoteSubpath.isEmpty &&
+            trimmedUserLocal.caseInsensitiveCompare(normalizedSMB.shareName) == .orderedSame
+        )
+        let finalLocal = SyncPair.sanitizeFolderName(
+            (trimmedUserLocal.isEmpty || shouldReplaceShareOnlyLocal) ? fallbackLocal : trimmedUserLocal
+        )
+
+        let trimmedUserTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldReplaceShareOnlyTitle = (
+            provider == .smb &&
+            !normalizedSMB.remoteSubpath.isEmpty &&
+            (trimmedUserTitle.caseInsensitiveCompare(normalizedSMB.shareName) == .orderedSame ||
+             trimmedUserTitle.caseInsensitiveCompare("SMB \(normalizedSMB.shareName)") == .orderedSame)
+        )
+        let finalTitle = (trimmedUserTitle.isEmpty || shouldReplaceShareOnlyTitle) ? fallbackTitle : trimmedUserTitle
 
         let pair = SyncPair(
             id: pairId,
@@ -543,7 +587,7 @@ struct AddEditSyncPairView: View {
             exportPublicToApplePhotos: privacyMode == .publicFolder ? exportPublicToApplePhotos : false,
             removeLocalCopyAfterPhotosImport: false,
             isEnabled: isEnabled,
-            smbConfig: provider == .smb ? currentSMBConfig : nil,
+            smbConfig: provider == .smb ? normalizedSMB : nil,
             driveConfig: provider == .googleDrive
                 ? GoogleDriveFolderConfig(
                     folderId: driveFolderId,
