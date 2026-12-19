@@ -1,0 +1,401 @@
+import SwiftUI
+
+struct AddEditSyncPairView: View {
+    @EnvironmentObject private var syncStore: SyncStore
+    @EnvironmentObject private var googleAuth: GoogleOAuthService
+    @Environment(\.presentationMode) private var presentationMode
+
+    let existingPair: SyncPair?
+
+    @State private var pairId: UUID = UUID()
+    @State private var title: String = ""
+    @State private var provider: SyncProviderType = .smb
+    @State private var localFolderName: String = ""
+    @State private var direction: SyncDirectionMode = .twoWay
+    @State private var conflictPolicy: ConflictResolutionPolicy = .newestWins
+    @State private var propagateDeletes: Bool = true
+    @State private var ignoreSystemJunk: Bool = true
+    @State private var isEnabled: Bool = true
+
+    // SMB fields
+    @State private var smbHost: String = ""
+    @State private var smbPortText: String = "445"
+    @State private var smbDomain: String = ""
+    @State private var smbIsGuest: Bool = false
+    @State private var smbUsername: String = ""
+    @State private var smbPassword: String = ""
+    @State private var smbShareName: String = ""
+    @State private var smbSubpath: String = ""
+    @State private var discoveredShares: [String] = []
+    @State private var isLoadingShares: Bool = false
+
+    // Google Drive fields
+    @State private var driveFolderId: String = "root"
+    @State private var driveFolderName: String = "My Drive"
+
+    // Sheets & Alerts
+    @State private var showSMBFolderPicker: Bool = false
+    @State private var showDriveFolderPicker: Bool = false
+    @State private var alertMessage: String? = nil
+    @State private var showAlert: Bool = false
+
+    init(existingPair: SyncPair? = nil) {
+        self.existingPair = existingPair
+    }
+
+    private var currentSMBConfig: SMBConnectionConfig {
+        SMBConnectionConfig(
+            host: smbHost,
+            port: Int(smbPortText) ?? 445,
+            domain: smbDomain,
+            shareName: smbShareName,
+            remoteSubpath: smbSubpath,
+            username: smbUsername,
+            isGuest: smbIsGuest
+        )
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("Loại nguồn dữ liệu")) {
+                    Picker("Nguồn đồng bộ", selection: $provider) {
+                        ForEach(SyncProviderType.allCases) { p in
+                            Text(p.displayName).tag(p)
+                        }
+                    }
+                    .pickerStyle(SegmentedPickerStyle())
+
+                    TextField("Tên gợi nhớ (ví dụ: Phim NAS, Tài liệu Drive)", text: $title)
+                }
+
+                if provider == .smb {
+                    smbSection
+                } else {
+                    googleDriveSection
+                }
+
+                Section(
+                    header: Text("Thư mục lưu trên iPad"),
+                    footer: Text("Thư mục này hiển thị trực tiếp trong ứng dụng Tệp -> Trên iPad của tôi -> iPadSync.")
+                ) {
+                    TextField("Tên thư mục cục bộ (ví dụ: SMB_Work)", text: $localFolderName)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                }
+
+                Section(header: Text("Cơ chế đồng bộ")) {
+                    Picker("Chiều đồng bộ", selection: $direction) {
+                        ForEach(SyncDirectionMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+
+                    if direction == .twoWay {
+                        Picker("Khi sửa cả 2 nơi", selection: $conflictPolicy) {
+                            ForEach(ConflictResolutionPolicy.allCases) { policy in
+                                Text(policy.displayName).tag(policy)
+                            }
+                        }
+                    }
+
+                    Toggle("Đồng bộ lệnh xoá 2 chiều", isOn: $propagateDeletes)
+                    Toggle("Bỏ qua file rác (desktop.ini, .DS_Store, Thumbs.db)", isOn: $ignoreSystemJunk)
+                    Toggle("Kích hoạt cấu hình này", isOn: $isEnabled)
+                }
+            }
+            .navigationTitle(existingPair == nil ? "Thêm thư mục đồng bộ" : "Sửa cấu hình đồng bộ")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Huỷ") {
+                        presentationMode.wrappedValue.dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Lưu") {
+                        saveConfiguration()
+                    }
+                }
+            }
+            .onAppear(perform: populateExisting)
+            .sheet(isPresented: $showSMBFolderPicker) {
+                SMBFolderPickerView(
+                    config: currentSMBConfig,
+                    password: smbPassword
+                ) { chosenSubpath in
+                    self.smbSubpath = chosenSubpath
+                    if localFolderName.isEmpty {
+                        let suggested = chosenSubpath.split(separator: "/").last.map(String.init) ?? smbShareName
+                        self.localFolderName = SyncPair.sanitizeFolderName(suggested)
+                    }
+                    if title.isEmpty {
+                        self.title = chosenSubpath.isEmpty ? "SMB \(smbShareName)" : "SMB \(chosenSubpath)"
+                    }
+                }
+            }
+            .sheet(isPresented: $showDriveFolderPicker) {
+                GoogleDriveFolderPickerView { chosenId, chosenPath in
+                    self.driveFolderId = chosenId
+                    self.driveFolderName = chosenPath
+                    let leaf = chosenPath.split(separator: "/").last?.trimmingCharacters(in: .whitespaces) ?? "GoogleDrive"
+                    if localFolderName.isEmpty {
+                        self.localFolderName = SyncPair.sanitizeFolderName(leaf)
+                    }
+                    if title.isEmpty {
+                        self.title = "Drive - \(leaf)"
+                    }
+                }
+            }
+            .alert(isPresented: $showAlert) {
+                Alert(
+                    title: Text("Thông báo"),
+                    message: Text(alertMessage ?? ""),
+                    dismissButton: .default(Text("Đóng"))
+                )
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    private var smbSection: some View {
+        Section(header: Text("Kết nối máy chủ SMB (Windows / NAS / Router)")) {
+            HStack {
+                Text("IP / Host")
+                    .frame(width: 90, alignment: .leading)
+                TextField("192.168.1.100", text: $smbHost)
+                    .keyboardType(.URL)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+            }
+
+            HStack {
+                Text("Cổng (Port)")
+                    .frame(width: 90, alignment: .leading)
+                TextField("445", text: $smbPortText)
+                    .keyboardType(.numberPad)
+            }
+
+            Toggle("Đăng nhập khách (Guest / Không mật khẩu)", isOn: $smbIsGuest)
+
+            if !smbIsGuest {
+                TextField("Tài khoản (Username)", text: $smbUsername)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                SecureField("Mật khẩu (Password)", text: $smbPassword)
+                TextField("Domain / Workgroup (tuỳ chọn)", text: $smbDomain)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+            }
+
+            HStack {
+                TextField("Tên Share (ví dụ: Data, Public)", text: $smbShareName)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+
+                Button {
+                    fetchSMBShares()
+                } label: {
+                    if isLoadingShares {
+                        ProgressView()
+                    } else {
+                        Text("Quét Share")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(smbHost.trimmingCharacters(in: .whitespaces).isEmpty || isLoadingShares)
+            }
+
+            if !discoveredShares.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(discoveredShares, id: \.self) { share in
+                            Button(share) {
+                                smbShareName = share
+                                if localFolderName.isEmpty {
+                                    localFolderName = SyncPair.sanitizeFolderName(share)
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(smbShareName == share ? .blue : .secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
+            TextField("Thư mục con (để trống nếu lấy cả Share)", text: $smbSubpath)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+
+            Button {
+                showSMBFolderPicker = true
+            } label: {
+                HStack {
+                    Image(systemName: "folder.badge.gearshape")
+                    Text("Duyệt chọn thư mục trực tiếp trên SMB...")
+                }
+            }
+            .disabled(smbHost.trimmingCharacters(in: .whitespaces).isEmpty || smbShareName.trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+    }
+
+    private var googleDriveSection: some View {
+        Section(header: Text("Thư mục Google Drive")) {
+            HStack {
+                Image(systemName: googleAuth.isSignedIn ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                    .foregroundColor(googleAuth.isSignedIn ? .green : .orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(googleAuth.isSignedIn ? googleAuth.signedInEmail : "Chưa đăng nhập Google Drive")
+                        .font(.subheadline)
+                    if !googleAuth.isSignedIn {
+                        Text("Hãy cấu hình OAuth Client ID ở tab Cài đặt hoặc bấm Đăng nhập bên dưới.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+
+            if !googleAuth.isSignedIn {
+                Button("Đăng nhập Google Drive ngay") {
+                    Task {
+                        do {
+                            try await googleAuth.signInInteractive()
+                        } catch {
+                            alertMessage = error.localizedDescription
+                            showAlert = true
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                Text("Thư mục chọn:")
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text(driveFolderName)
+                    .fontWeight(.medium)
+            }
+
+            Button {
+                showDriveFolderPicker = true
+            } label: {
+                HStack {
+                    Image(systemName: "folder.fill.badge.person.crop")
+                    Text("Duyệt chọn thư mục trên Google Drive...")
+                }
+            }
+            .disabled(!googleAuth.isSignedIn)
+
+            HStack {
+                Text("Folder ID")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                TextField("root hoặc ID thư mục", text: $driveFolderId)
+                    .font(.caption)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+            }
+        }
+    }
+
+    private func populateExisting() {
+        guard let p = existingPair else { return }
+        pairId = p.id
+        title = p.title
+        provider = p.provider
+        localFolderName = p.localFolderName
+        direction = p.direction
+        conflictPolicy = p.conflictPolicy
+        propagateDeletes = p.propagateDeletes
+        ignoreSystemJunk = p.ignoreSystemJunk
+        isEnabled = p.isEnabled
+
+        if let smb = p.smbConfig {
+            smbHost = smb.host
+            smbPortText = "\(smb.port)"
+            smbDomain = smb.domain
+            smbShareName = smb.shareName
+            smbSubpath = smb.remoteSubpath
+            smbUsername = smb.username
+            smbIsGuest = smb.isGuest
+            smbPassword = SMBClientService.loadPassword(for: p.id)
+        }
+
+        if let gd = p.driveConfig {
+            driveFolderId = gd.folderId
+            driveFolderName = gd.folderName
+        }
+    }
+
+    private func fetchSMBShares() {
+        isLoadingShares = true
+        let cfg = currentSMBConfig
+        let pwd = smbPassword
+        Task {
+            do {
+                let shares = try await SMBClientService.listShares(config: cfg, password: pwd)
+                await MainActor.run {
+                    self.discoveredShares = shares
+                    if self.smbShareName.isEmpty, let first = shares.first {
+                        self.smbShareName = first
+                    }
+                    self.isLoadingShares = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.isLoadingShares = false
+                    self.alertMessage = "Không quét được Share SMB: \(error.localizedDescription)"
+                    self.showAlert = true
+                }
+            }
+        }
+    }
+
+    private func saveConfiguration() {
+        if provider == .smb {
+            guard currentSMBConfig.normalizedServerURL != nil else {
+                alertMessage = "Vui lòng nhập địa chỉ IP hoặc Hostname của máy chủ SMB."
+                showAlert = true
+                return
+            }
+            guard !smbShareName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                alertMessage = "Vui lòng nhập hoặc quét chọn tên Share trên máy chủ SMB."
+                showAlert = true
+                return
+            }
+        }
+
+        let fallbackLocal: String
+        if provider == .smb {
+            let leaf = smbSubpath.split(separator: "/").last.map(String.init) ?? smbShareName
+            fallbackLocal = "SMB_\(leaf)"
+        } else {
+            let leaf = driveFolderName.split(separator: "/").last?.trimmingCharacters(in: .whitespaces) ?? "MyDrive"
+            fallbackLocal = "Drive_\(leaf)"
+        }
+
+        let finalLocal = SyncPair.sanitizeFolderName(localFolderName.isEmpty ? fallbackLocal : localFolderName)
+        let finalTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? finalLocal : title.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let pair = SyncPair(
+            id: pairId,
+            title: finalTitle,
+            provider: provider,
+            localFolderName: finalLocal,
+            direction: direction,
+            conflictPolicy: conflictPolicy,
+            propagateDeletes: propagateDeletes,
+            ignoreSystemJunk: ignoreSystemJunk,
+            isEnabled: isEnabled,
+            smbConfig: provider == .smb ? currentSMBConfig : nil,
+            driveConfig: provider == .googleDrive ? GoogleDriveFolderConfig(folderId: driveFolderId, folderName: driveFolderName) : nil,
+            lastSyncDate: existingPair?.lastSyncDate,
+            lastSyncSummary: existingPair?.lastSyncSummary,
+            lastSyncSucceeded: existingPair?.lastSyncSucceeded
+        )
+
+        syncStore.upsertPair(pair, smbPassword: provider == .smb ? smbPassword : nil)
+        presentationMode.wrappedValue.dismiss()
+    }
+}

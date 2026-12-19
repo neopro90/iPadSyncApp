@@ -1,0 +1,839 @@
+import Foundation
+import UIKit
+
+struct LocalFileEntry: Sendable {
+    let name: String
+    let relativePath: String
+    let url: URL
+    let size: Int64
+    let modifiedDate: Date
+}
+
+@MainActor
+final class SyncStore: ObservableObject {
+    static let shared = SyncStore()
+
+    private static let autoSyncKey = "ipadsync_auto_sync_on_launch"
+
+    @Published var syncPairs: [SyncPair] = []
+    @Published var syncLogs: [SyncRunRecord] = []
+
+    @Published private(set) var isSyncing: Bool = false
+    @Published private(set) var activePairId: UUID? = nil
+    @Published private(set) var statusMessage: String = "Sẵn sàng đồng bộ"
+    @Published private(set) var completedSteps: Int = 0
+    @Published private(set) var totalSteps: Int = 0
+
+    @Published var autoSyncOnLaunch: Bool {
+        didSet {
+            UserDefaults.standard.set(autoSyncOnLaunch, forKey: Self.autoSyncKey)
+        }
+    }
+
+    private var activeTask: Task<Void, Never>? = nil
+
+    private init() {
+        self.autoSyncOnLaunch = UserDefaults.standard.bool(forKey: Self.autoSyncKey)
+        Self.ensureDocumentsVisibleInFilesApp()
+        loadPairs()
+        loadLogs()
+    }
+
+    var progressFraction: Double {
+        guard totalSteps > 0 else { return 0 }
+        return min(1.0, Double(completedSteps) / Double(totalSteps))
+    }
+
+    // MARK: - Persistence
+
+    private static func appSupportDir() throws -> URL {
+        let base = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let dir = base.appendingPathComponent("iPadSync", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    static func ensureDocumentsVisibleInFilesApp() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        if !FileManager.default.fileExists(atPath: docs.path) {
+            try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        }
+        let readmeURL = docs.appendingPathComponent("HUONG_DAN_IPADSYNC.txt")
+        if !FileManager.default.fileExists(atPath: readmeURL.path) {
+            let text = """
+            Thư mục lưu trữ cục bộ của ứng dụng iPadSync (Trên iPad của tôi -> iPadSync).
+            - Mỗi cấu hình đồng bộ SMB hoặc Google Drive sẽ tạo một thư mục con riêng tại đây.
+            - Khi bật chế độ Đồng bộ 2 chiều, mọi file bạn chỉnh sửa, thêm mới hoặc xoá trong thư mục con đều sẽ được đồng bộ hai chiều với máy chủ SMB / Google Drive.
+            """
+            try? text.data(using: .utf8)?.write(to: readmeURL, options: .atomic)
+        }
+    }
+
+    func loadPairs() {
+        guard let url = try? Self.appSupportDir().appendingPathComponent("sync_pairs.json"),
+              let data = try? Data(contentsOf: url) else {
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let decoded = try? decoder.decode([SyncPair].self, from: data) {
+            self.syncPairs = decoded
+        }
+    }
+
+    func savePairs() {
+        guard let url = try? Self.appSupportDir().appendingPathComponent("sync_pairs.json") else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted]
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(syncPairs) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func loadLogs() {
+        guard let url = try? Self.appSupportDir().appendingPathComponent("sync_logs.json"),
+              let data = try? Data(contentsOf: url) else {
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let decoded = try? decoder.decode([SyncRunRecord].self, from: data) {
+            self.syncLogs = decoded
+        }
+    }
+
+    func saveLogs() {
+        guard let url = try? Self.appSupportDir().appendingPathComponent("sync_logs.json") else { return }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let trimmed = Array(syncLogs.prefix(50))
+        if let data = try? encoder.encode(trimmed) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func clearLogs() {
+        syncLogs.removeAll()
+        saveLogs()
+    }
+
+    // MARK: - CRUD
+
+    func upsertPair(_ pair: SyncPair, smbPassword: String? = nil) {
+        if let smbPassword = smbPassword, pair.provider == .smb {
+            SMBClientService.savePassword(smbPassword, for: pair.id)
+        }
+        let localDir = pair.localFolderURL
+        if !FileManager.default.fileExists(atPath: localDir.path) {
+            try? FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        }
+
+        if let idx = syncPairs.firstIndex(where: { $0.id == pair.id }) {
+            syncPairs[idx] = pair
+        } else {
+            syncPairs.append(pair)
+        }
+        savePairs()
+    }
+
+    func deletePair(_ pair: SyncPair, removeLocalFiles: Bool = false) {
+        syncPairs.removeAll { $0.id == pair.id }
+        SMBClientService.deletePassword(for: pair.id)
+        SyncManifest.delete(for: pair.id)
+        if removeLocalFiles && FileManager.default.fileExists(atPath: pair.localFolderURL.path) {
+            try? FileManager.default.removeItem(at: pair.localFolderURL)
+        }
+        savePairs()
+        StorageQuotaManager.shared.refresh()
+    }
+
+    // MARK: - Sync Execution
+
+    func cancelActiveSync() {
+        activeTask?.cancel()
+        statusMessage = "Đang huỷ đồng bộ..."
+    }
+
+    func syncAllEnabled() {
+        guard !isSyncing else { return }
+        let targets = syncPairs.filter(\.isEnabled)
+        guard !targets.isEmpty else { return }
+        runSyncQueue(pairs: targets)
+    }
+
+    func syncSingle(_ pair: SyncPair) {
+        guard !isSyncing else { return }
+        runSyncQueue(pairs: [pair])
+    }
+
+    private func runSyncQueue(pairs: [SyncPair]) {
+        isSyncing = true
+        UIApplication.shared.isIdleTimerDisabled = true
+        let reserveBytes = StorageQuotaManager.shared.minimumFreeReserveBytes
+
+        activeTask = Task {
+            defer {
+                UIApplication.shared.isIdleTimerDisabled = false
+                self.isSyncing = false
+                self.activePairId = nil
+                self.activeTask = nil
+                StorageQuotaManager.shared.refresh()
+            }
+
+            for pair in pairs {
+                if Task.isCancelled { break }
+                self.activePairId = pair.id
+                self.completedSteps = 0
+                self.totalSteps = 0
+                self.statusMessage = "Đang quét \(pair.title)..."
+
+                let record = await executeSync(for: pair, reserveBytes: reserveBytes)
+                self.syncLogs.insert(record, at: 0)
+                if self.syncLogs.count > 50 {
+                    self.syncLogs = Array(self.syncLogs.prefix(50))
+                }
+                self.saveLogs()
+
+                if let idx = self.syncPairs.firstIndex(where: { $0.id == pair.id }) {
+                    self.syncPairs[idx].lastSyncDate = record.finishedAt
+                    self.syncPairs[idx].lastSyncSucceeded = record.succeeded
+                    self.syncPairs[idx].lastSyncSummary = record.summaryMessage
+                    self.savePairs()
+                }
+            }
+
+            self.statusMessage = Task.isCancelled ? "Đã huỷ đồng bộ" : "Hoàn tất đồng bộ"
+        }
+    }
+
+    // MARK: - Core Two-Way Sync Algorithm
+
+    private enum PlannedOperation {
+        case download(RemoteItem)
+        case upload(LocalFileEntry, existingRemote: RemoteItem?)
+        case conflictKeepBoth(LocalFileEntry, RemoteItem)
+        case deleteLocal(LocalFileEntry)
+        case deleteRemote(RemoteItem)
+    }
+
+    private static func isSameModifiedTime(_ a: Date, _ b: Date) -> Bool {
+        abs(a.timeIntervalSince(b)) <= 2.5
+    }
+
+    private func executeSync(for pair: SyncPair, reserveBytes: Int64) async -> SyncRunRecord {
+        let startedAt = Date()
+        var events: [SyncFileEvent] = []
+        var downloadedCount = 0
+        var uploadedCount = 0
+        var deletedCount = 0
+        var errorCount = 0
+        var bytesDownloaded: Int64 = 0
+        var bytesUploaded: Int64 = 0
+
+        let localRoot = pair.localFolderURL
+        if !FileManager.default.fileExists(atPath: localRoot.path) {
+            try? FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
+        }
+
+        // Open provider session
+        var smbSession: SMBConnectedSession? = nil
+        var driveSession: GoogleDriveSession? = nil
+
+        do {
+            switch pair.provider {
+            case .smb:
+                guard let cfg = pair.smbConfig else {
+                    throw SMBServiceError.invalidServerURL
+                }
+                let pwd = SMBClientService.loadPassword(for: pair.id)
+                let s = try SMBConnectedSession(config: cfg, password: pwd)
+                try await s.connect()
+                smbSession = s
+            case .googleDrive:
+                let folderId = pair.driveConfig?.folderId ?? "root"
+                driveSession = GoogleDriveSession(rootFolderId: folderId)
+            }
+        } catch {
+            let msg = error.localizedDescription
+            events.append(SyncFileEvent(relativePath: pair.title, action: .error, detail: msg))
+            return SyncRunRecord(
+                id: UUID(),
+                pairId: pair.id,
+                pairTitle: pair.title,
+                provider: pair.provider,
+                startedAt: startedAt,
+                finishedAt: Date(),
+                downloadedCount: 0,
+                uploadedCount: 0,
+                deletedCount: 0,
+                errorCount: 1,
+                bytesDownloaded: 0,
+                bytesUploaded: 0,
+                succeeded: false,
+                summaryMessage: msg,
+                events: events
+            )
+        }
+
+        defer {
+            if let s = smbSession {
+                Task { await s.disconnect() }
+            }
+        }
+
+        // Scan Local & Remote trees
+        let localMap = Self.scanLocalDirectory(rootURL: localRoot, ignoreSystemJunk: pair.ignoreSystemJunk)
+        let remoteMap: [String: RemoteItem]
+        do {
+            if let s = smbSession {
+                remoteMap = try await s.scanRemoteTree(ignoreSystemJunk: pair.ignoreSystemJunk)
+            } else if let g = driveSession {
+                remoteMap = try await g.scanRemoteTree(ignoreSystemJunk: pair.ignoreSystemJunk)
+            } else {
+                remoteMap = [:]
+            }
+        } catch {
+            let msg = "Lỗi quét thư mục nguồn: \(error.localizedDescription)"
+            events.append(SyncFileEvent(relativePath: pair.remoteDescription, action: .error, detail: msg))
+            return SyncRunRecord(
+                id: UUID(),
+                pairId: pair.id,
+                pairTitle: pair.title,
+                provider: pair.provider,
+                startedAt: startedAt,
+                finishedAt: Date(),
+                downloadedCount: 0,
+                uploadedCount: 0,
+                deletedCount: 0,
+                errorCount: 1,
+                bytesDownloaded: 0,
+                bytesUploaded: 0,
+                succeeded: false,
+                summaryMessage: msg,
+                events: events
+            )
+        }
+
+        var manifest = SyncManifest.load(for: pair.id)
+        var allPathsSet = Set(localMap.keys)
+        allPathsSet.formUnion(remoteMap.keys)
+        allPathsSet.formUnion(manifest.entries.keys)
+        let allPaths = allPathsSet.sorted()
+
+        var plan: [PlannedOperation] = []
+
+        for relPath in allPaths {
+            let local = localMap[relPath]
+            let remote = remoteMap[relPath]
+            let base = manifest.entries[relPath]
+
+            switch (local, remote) {
+            case (.some(let loc), .some(let rem)):
+                let remDate = rem.modifiedDate ?? loc.modifiedDate
+                if loc.size == rem.size && Self.isSameModifiedTime(loc.modifiedDate, remDate) {
+                    manifest.entries[relPath] = ManifestEntry(
+                        relativePath: relPath,
+                        size: loc.size,
+                        localModified: loc.modifiedDate,
+                        remoteModified: remDate,
+                        remoteId: rem.remoteId
+                    )
+                    continue
+                }
+
+                let localChanged: Bool
+                let remoteChanged: Bool
+                if let base = base {
+                    localChanged = (loc.size != base.size) || !Self.isSameModifiedTime(loc.modifiedDate, base.localModified)
+                    remoteChanged = (rem.size != base.size) || !Self.isSameModifiedTime(remDate, base.remoteModified)
+                } else {
+                    localChanged = true
+                    remoteChanged = true
+                }
+
+                switch pair.direction {
+                case .downloadOnly:
+                    if remoteChanged || loc.size != rem.size {
+                        plan.append(.download(rem))
+                    }
+                case .uploadOnly:
+                    if localChanged || loc.size != rem.size {
+                        plan.append(.upload(loc, existingRemote: rem))
+                    }
+                case .twoWay:
+                    if remoteChanged && !localChanged {
+                        plan.append(.download(rem))
+                    } else if localChanged && !remoteChanged {
+                        plan.append(.upload(loc, existingRemote: rem))
+                    } else if localChanged && remoteChanged {
+                        switch pair.conflictPolicy {
+                        case .newestWins:
+                            if loc.modifiedDate > remDate.addingTimeInterval(2.5) {
+                                plan.append(.upload(loc, existingRemote: rem))
+                            } else {
+                                plan.append(.download(rem))
+                            }
+                        case .preferRemote:
+                            plan.append(.download(rem))
+                        case .preferLocal:
+                            plan.append(.upload(loc, existingRemote: rem))
+                        case .keepBoth:
+                            plan.append(.conflictKeepBoth(loc, rem))
+                        }
+                    }
+                }
+
+            case (.none, .some(let rem)):
+                let remDate = rem.modifiedDate ?? Date()
+                switch pair.direction {
+                case .downloadOnly:
+                    plan.append(.download(rem))
+                case .uploadOnly:
+                    if base != nil && pair.propagateDeletes {
+                        plan.append(.deleteRemote(rem))
+                    }
+                case .twoWay:
+                    if let base = base {
+                        // Existed at last sync, now deleted on iPad
+                        let remoteAlsoUpdated = (rem.size != base.size) || !Self.isSameModifiedTime(remDate, base.remoteModified)
+                        if pair.propagateDeletes && !remoteAlsoUpdated {
+                            plan.append(.deleteRemote(rem))
+                        } else {
+                            plan.append(.download(rem))
+                        }
+                    } else {
+                        // Newly added on remote
+                        plan.append(.download(rem))
+                    }
+                }
+
+            case (.some(let loc), .none):
+                switch pair.direction {
+                case .uploadOnly:
+                    plan.append(.upload(loc, existingRemote: nil))
+                case .downloadOnly:
+                    if base != nil && pair.propagateDeletes {
+                        plan.append(.deleteLocal(loc))
+                    }
+                case .twoWay:
+                    if let base = base {
+                        // Existed at last sync, now deleted on remote
+                        let localAlsoUpdated = (loc.size != base.size) || !Self.isSameModifiedTime(loc.modifiedDate, base.localModified)
+                        if pair.propagateDeletes && !localAlsoUpdated {
+                            plan.append(.deleteLocal(loc))
+                        } else {
+                            plan.append(.upload(loc, existingRemote: nil))
+                        }
+                    } else {
+                        // Newly created on iPad
+                        plan.append(.upload(loc, existingRemote: nil))
+                    }
+                }
+
+            case (.none, .none):
+                manifest.entries.removeValue(forKey: relPath)
+            }
+        }
+
+        self.totalSteps = plan.count
+        self.completedSteps = 0
+
+        if plan.isEmpty {
+            manifest.updatedAt = Date()
+            try? manifest.save()
+            return SyncRunRecord(
+                id: UUID(),
+                pairId: pair.id,
+                pairTitle: pair.title,
+                provider: pair.provider,
+                startedAt: startedAt,
+                finishedAt: Date(),
+                downloadedCount: 0,
+                uploadedCount: 0,
+                deletedCount: 0,
+                errorCount: 0,
+                bytesDownloaded: 0,
+                bytesUploaded: 0,
+                succeeded: true,
+                summaryMessage: "Mọi tệp đều đã đồng bộ mới nhất (\(localMap.count) tệp).",
+                events: []
+            )
+        }
+
+        var opsSinceManifestSave = 0
+        var quotaStopped = false
+
+        for op in plan {
+            if Task.isCancelled { break }
+
+            switch op {
+            case .download(let rem):
+                let destURL = Self.localURL(root: localRoot, relativePath: rem.relativePath)
+                let existingSize = localMap[rem.relativePath]?.size ?? 0
+
+                if !StorageQuotaManager.canSafelyDownload(
+                    incomingBytes: rem.size,
+                    replacingLocalBytes: existingSize,
+                    reserveBytes: reserveBytes
+                ) {
+                    quotaStopped = true
+                    errorCount += 1
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: rem.relativePath,
+                            action: .skippedQuota,
+                            detail: "Bỏ qua tải về để giữ dung lượng trống an toàn trên iPad (\(StorageQuotaManager.formatBytes(reserveBytes)))."
+                        )
+                    )
+                    self.completedSteps += 1
+                    continue
+                }
+
+                self.statusMessage = "Đang tải về: \(rem.name)"
+                do {
+                    if let s = smbSession {
+                        try await s.downloadFile(
+                            relativePath: rem.relativePath,
+                            to: destURL,
+                            expectedModifiedDate: rem.modifiedDate
+                        )
+                    } else if let g = driveSession, let fileId = rem.remoteId {
+                        try await g.downloadFile(
+                            fileId: fileId,
+                            to: destURL,
+                            expectedModifiedDate: rem.modifiedDate
+                        )
+                    }
+
+                    let localAttrs = try? FileManager.default.attributesOfItem(atPath: destURL.path)
+                    let finalLocalDate = (localAttrs?[.modificationDate] as? Date) ?? rem.modifiedDate ?? Date()
+                    let finalSize = (localAttrs?[.size] as? NSNumber)?.int64Value ?? rem.size
+
+                    manifest.entries[rem.relativePath] = ManifestEntry(
+                        relativePath: rem.relativePath,
+                        size: finalSize,
+                        localModified: finalLocalDate,
+                        remoteModified: rem.modifiedDate ?? finalLocalDate,
+                        remoteId: rem.remoteId
+                    )
+                    downloadedCount += 1
+                    bytesDownloaded += finalSize
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: rem.relativePath,
+                            action: .downloaded,
+                            bytesTransferred: finalSize
+                        )
+                    )
+                } catch {
+                    errorCount += 1
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: rem.relativePath,
+                            action: .error,
+                            detail: "Lỗi tải về: \(error.localizedDescription)"
+                        )
+                    )
+                }
+
+            case .upload(let loc, let existingRemote):
+                self.statusMessage = "Đang đẩy lên: \(loc.name)"
+                do {
+                    var uploadedRemoteDate = loc.modifiedDate
+                    var uploadedRemoteId = existingRemote?.remoteId
+
+                    if let s = smbSession {
+                        uploadedRemoteDate = try await s.uploadFile(
+                            from: loc.url,
+                            toRelativePath: loc.relativePath,
+                            overwritingExisting: existingRemote != nil
+                        )
+                    } else if let g = driveSession {
+                        let res = try await g.uploadFile(
+                            from: loc.url,
+                            toRelativePath: loc.relativePath,
+                            existingFileId: existingRemote?.remoteId
+                        )
+                        uploadedRemoteId = res.fileId
+                        uploadedRemoteDate = res.modifiedDate
+                    }
+
+                    manifest.entries[loc.relativePath] = ManifestEntry(
+                        relativePath: loc.relativePath,
+                        size: loc.size,
+                        localModified: loc.modifiedDate,
+                        remoteModified: uploadedRemoteDate,
+                        remoteId: uploadedRemoteId
+                    )
+                    uploadedCount += 1
+                    bytesUploaded += loc.size
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: loc.relativePath,
+                            action: .uploaded,
+                            bytesTransferred: loc.size
+                        )
+                    )
+                } catch {
+                    errorCount += 1
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: loc.relativePath,
+                            action: .error,
+                            detail: "Lỗi đẩy lên: \(error.localizedDescription)"
+                        )
+                    )
+                }
+
+            case .conflictKeepBoth(let loc, let rem):
+                self.statusMessage = "Xử lý xung đột: \(loc.name)"
+                do {
+                    let conflictRel = Self.makeConflictRelativePath(for: loc.relativePath)
+                    let conflictURL = Self.localURL(root: localRoot, relativePath: conflictRel)
+                    let conflictDir = conflictURL.deletingLastPathComponent()
+                    if !FileManager.default.fileExists(atPath: conflictDir.path) {
+                        try FileManager.default.createDirectory(at: conflictDir, withIntermediateDirectories: true)
+                    }
+                    try FileManager.default.moveItem(at: loc.url, to: conflictURL)
+
+                    // Upload renamed iPad copy so both sides keep it
+                    var conflictRemoteDate = loc.modifiedDate
+                    var conflictRemoteId: String? = nil
+                    if let s = smbSession {
+                        conflictRemoteDate = try await s.uploadFile(
+                            from: conflictURL,
+                            toRelativePath: conflictRel,
+                            overwritingExisting: false
+                        )
+                    } else if let g = driveSession {
+                        let res = try await g.uploadFile(
+                            from: conflictURL,
+                            toRelativePath: conflictRel,
+                            existingFileId: nil
+                        )
+                        conflictRemoteId = res.fileId
+                        conflictRemoteDate = res.modifiedDate
+                    }
+                    manifest.entries[conflictRel] = ManifestEntry(
+                        relativePath: conflictRel,
+                        size: loc.size,
+                        localModified: loc.modifiedDate,
+                        remoteModified: conflictRemoteDate,
+                        remoteId: conflictRemoteId
+                    )
+                    uploadedCount += 1
+                    bytesUploaded += loc.size
+
+                    // Download remote version to original path
+                    let destURL = Self.localURL(root: localRoot, relativePath: rem.relativePath)
+                    if StorageQuotaManager.canSafelyDownload(
+                        incomingBytes: rem.size,
+                        replacingLocalBytes: 0,
+                        reserveBytes: reserveBytes
+                    ) {
+                        if let s = smbSession {
+                            try await s.downloadFile(
+                                relativePath: rem.relativePath,
+                                to: destURL,
+                                expectedModifiedDate: rem.modifiedDate
+                            )
+                        } else if let g = driveSession, let fileId = rem.remoteId {
+                            try await g.downloadFile(
+                                fileId: fileId,
+                                to: destURL,
+                                expectedModifiedDate: rem.modifiedDate
+                            )
+                        }
+                        let finalDate = rem.modifiedDate ?? Date()
+                        manifest.entries[rem.relativePath] = ManifestEntry(
+                            relativePath: rem.relativePath,
+                            size: rem.size,
+                            localModified: finalDate,
+                            remoteModified: finalDate,
+                            remoteId: rem.remoteId
+                        )
+                        downloadedCount += 1
+                        bytesDownloaded += rem.size
+                    }
+
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: rem.relativePath,
+                            action: .conflictResolved,
+                            bytesTransferred: loc.size + rem.size,
+                            detail: "Đã giữ bản trên iPad thành \(conflictRel)"
+                        )
+                    )
+                } catch {
+                    errorCount += 1
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: loc.relativePath,
+                            action: .error,
+                            detail: "Lỗi xử lý xung đột: \(error.localizedDescription)"
+                        )
+                    )
+                }
+
+            case .deleteLocal(let loc):
+                self.statusMessage = "Xoá tệp cục bộ: \(loc.name)"
+                do {
+                    if FileManager.default.fileExists(atPath: loc.url.path) {
+                        try FileManager.default.removeItem(at: loc.url)
+                    }
+                    manifest.entries.removeValue(forKey: loc.relativePath)
+                    deletedCount += 1
+                    events.append(SyncFileEvent(relativePath: loc.relativePath, action: .deletedLocal))
+                } catch {
+                    errorCount += 1
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: loc.relativePath,
+                            action: .error,
+                            detail: "Không xoá được tệp cục bộ: \(error.localizedDescription)"
+                        )
+                    )
+                }
+
+            case .deleteRemote(let rem):
+                self.statusMessage = "Xoá trên nguồn: \(rem.name)"
+                do {
+                    if let s = smbSession {
+                        try await s.deleteRemoteFile(relativePath: rem.relativePath)
+                    } else if let g = driveSession, let fileId = rem.remoteId {
+                        try await g.trashFile(fileId: fileId)
+                    }
+                    manifest.entries.removeValue(forKey: rem.relativePath)
+                    deletedCount += 1
+                    events.append(SyncFileEvent(relativePath: rem.relativePath, action: .deletedRemote))
+                } catch {
+                    errorCount += 1
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: rem.relativePath,
+                            action: .error,
+                            detail: "Không xoá được trên nguồn: \(error.localizedDescription)"
+                        )
+                    )
+                }
+            }
+
+            self.completedSteps += 1
+            opsSinceManifestSave += 1
+            if opsSinceManifestSave >= 10 {
+                manifest.updatedAt = Date()
+                try? manifest.save()
+                opsSinceManifestSave = 0
+            }
+        }
+
+        manifest.updatedAt = Date()
+        try? manifest.save()
+
+        let succeeded = (errorCount == 0) && !Task.isCancelled
+        var summaryParts: [String] = []
+        if downloadedCount > 0 { summaryParts.append("Tải về \(downloadedCount)") }
+        if uploadedCount > 0 { summaryParts.append("Đẩy lên \(uploadedCount)") }
+        if deletedCount > 0 { summaryParts.append("Xoá \(deletedCount)") }
+        if quotaStopped { summaryParts.append("Chạm ngưỡng bảo vệ bộ nhớ trống") }
+        if errorCount > 0 && !quotaStopped { summaryParts.append("Lỗi \(errorCount)") }
+        if Task.isCancelled { summaryParts.append("Đã huỷ giữa chừng") }
+        let summary = summaryParts.isEmpty ? "Đồng bộ hoàn tất." : summaryParts.joined(separator: " • ")
+
+        return SyncRunRecord(
+            id: UUID(),
+            pairId: pair.id,
+            pairTitle: pair.title,
+            provider: pair.provider,
+            startedAt: startedAt,
+            finishedAt: Date(),
+            downloadedCount: downloadedCount,
+            uploadedCount: uploadedCount,
+            deletedCount: deletedCount,
+            errorCount: errorCount,
+            bytesDownloaded: bytesDownloaded,
+            bytesUploaded: bytesUploaded,
+            succeeded: succeeded,
+            summaryMessage: summary,
+            events: events
+        )
+    }
+
+    // MARK: - Local Filesystem Helpers
+
+    nonisolated static func localURL(root: URL, relativePath: String) -> URL {
+        let parts = RemoteItem.normalizeRelativePath(relativePath).split(separator: "/").map(String.init)
+        var current = root
+        for (idx, part) in parts.enumerated() {
+            let isDir = idx < (parts.count - 1)
+            current = current.appendingPathComponent(part, isDirectory: isDir)
+        }
+        return current
+    }
+
+    nonisolated static func makeConflictRelativePath(for relativePath: String) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = fmt.string(from: Date())
+
+        let ns = relativePath as NSString
+        let ext = ns.pathExtension
+        let withoutExt = ns.deletingPathExtension
+        if ext.isEmpty {
+            return "\(withoutExt) (iPad-\(stamp))"
+        }
+        return "\(withoutExt) (iPad-\(stamp)).\(ext)"
+    }
+
+    nonisolated static func scanLocalDirectory(rootURL: URL, ignoreSystemJunk: Bool) -> [String: LocalFileEntry] {
+        var map: [String: LocalFileEntry] = [:]
+        let standardizedRoot = rootURL.standardizedFileURL.path
+        guard let enumerator = FileManager.default.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey],
+            options: []
+        ) else {
+            return map
+        }
+
+        for case let itemURL as URL in enumerator {
+            let name = itemURL.lastPathComponent
+            if name.hasPrefix(".ipadsync_") {
+                continue
+            }
+            if ignoreSystemJunk && RemoteItem.isSystemJunkFile(name: name) {
+                continue
+            }
+            guard let vals = try? itemURL.resourceValues(forKeys: [
+                .isRegularFileKey,
+                .fileSizeKey,
+                .contentModificationDateKey
+            ]), vals.isRegularFile == true else {
+                continue
+            }
+
+            let fullPath = itemURL.standardizedFileURL.path
+            guard fullPath.hasPrefix(standardizedRoot) else { continue }
+            var rel = String(fullPath.dropFirst(standardizedRoot.count))
+            rel = RemoteItem.normalizeRelativePath(rel)
+            guard !rel.isEmpty else { continue }
+
+            map[rel] = LocalFileEntry(
+                name: name,
+                relativePath: rel,
+                url: itemURL,
+                size: Int64(vals.fileSize ?? 0),
+                modifiedDate: vals.contentModificationDate ?? Date()
+            )
+        }
+        return map
+    }
+}

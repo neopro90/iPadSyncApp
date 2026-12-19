@@ -1,0 +1,72 @@
+import Foundation
+
+struct ManifestEntry: Codable, Equatable, Sendable {
+    var relativePath: String
+    var size: Int64
+    var localModified: Date
+    var remoteModified: Date
+    var remoteId: String?
+}
+
+struct SyncManifest: Codable, Sendable {
+    var pairId: UUID
+    var updatedAt: Date
+    var entries: [String: ManifestEntry]
+
+    init(pairId: UUID, updatedAt: Date = Date(), entries: [String: ManifestEntry] = [:]) {
+        self.pairId = pairId
+        self.updatedAt = updatedAt
+        self.entries = entries
+    }
+
+    private static func manifestsDirectoryURL() throws -> URL {
+        let appSupport = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let dir = appSupport
+            .appendingPathComponent("iPadSync", isDirectory: true)
+            .appendingPathComponent("Manifests", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    static func fileURL(for pairId: UUID) throws -> URL {
+        try manifestsDirectoryURL().appendingPathComponent("\(pairId.uuidString).json")
+    }
+
+    static func load(for pairId: UUID) -> SyncManifest {
+        do {
+            let url = try fileURL(for: pairId)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                return SyncManifest(pairId: pairId)
+            }
+            let data = try Data(contentsOf: url)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(SyncManifest.self, from: data)
+        } catch {
+            return SyncManifest(pairId: pairId)
+        }
+    }
+
+    func save() throws {
+        let url = try SyncManifest.fileURL(for: pairId)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(self)
+        try data.write(to: url, options: .atomic)
+    }
+
+    static func delete(for pairId: UUID) {
+        if let url = try? fileURL(for: pairId),
+           FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
