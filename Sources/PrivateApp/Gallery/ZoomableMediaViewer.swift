@@ -95,7 +95,7 @@ struct MediaThumbnailCellView: View {
 // MARK: - Hardware-Accelerated Pinch-to-Zoom UIScrollView
 
 struct ZoomableImageScrollView: UIViewRepresentable {
-    let imageURL: URL
+    let mediaItem: VaultMediaItem
     let onSingleTap: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -128,33 +128,42 @@ struct ZoomableImageScrollView: UIViewRepresentable {
         singleTap.require(toFail: doubleTap)
         scrollView.addGestureRecognizer(singleTap)
 
-        context.coordinator.loadImage(url: imageURL, into: scrollView)
+        context.coordinator.loadImage(item: mediaItem)
         return scrollView
     }
 
     func updateUIView(_ scrollView: UIScrollView, context: Context) {
         context.coordinator.onSingleTap = onSingleTap
-        if context.coordinator.loadedURL != imageURL {
+        if context.coordinator.loadedKey != mediaItem.storageKey {
             scrollView.setZoomScale(1.0, animated: false)
-            context.coordinator.loadImage(url: imageURL, into: scrollView)
+            context.coordinator.loadImage(item: mediaItem)
         }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
         weak var imageView: UIImageView?
-        var loadedURL: URL?
+        var loadedKey: String?
         var onSingleTap: () -> Void
 
         init(onSingleTap: @escaping () -> Void) {
             self.onSingleTap = onSingleTap
         }
 
-        func loadImage(url: URL, into scrollView: UIScrollView) {
-            loadedURL = url
+        func loadImage(item: VaultMediaItem) {
+            loadedKey = item.storageKey
             Task.detached(priority: .userInitiated) {
-                let img = UIImage(contentsOfFile: url.path)
+                let img: UIImage?
+                if item.isPrivateVault {
+                    if let plainData = try? VaultCryptoService.shared.decryptFileToMemory(at: item.url) {
+                        img = UIImage(data: plainData)
+                    } else {
+                        img = nil
+                    }
+                } else {
+                    img = UIImage(contentsOfFile: item.url.path)
+                }
                 await MainActor.run { [weak self] in
-                    guard let self = self, self.loadedURL == url else { return }
+                    guard let self = self, self.loadedKey == item.storageKey else { return }
                     self.imageView?.image = img
                 }
             }
@@ -179,6 +188,49 @@ struct ZoomableImageScrollView: UIViewRepresentable {
                 let h = scrollView.bounds.height / targetScale
                 let rect = CGRect(x: point.x - (w / 2), y: point.y - (h / 2), width: w, height: h)
                 scrollView.zoom(to: rect, animated: true)
+            }
+        }
+    }
+}
+
+struct VaultVideoContainerView: View {
+    let mediaItem: VaultMediaItem
+
+    @State private var playableURL: URL? = nil
+    @State private var tempDecryptedURL: URL? = nil
+
+    var body: some View {
+        Group {
+            if let url = playableURL {
+                FullScreenVideoPlayerRepresentable(videoURL: url)
+            } else {
+                ProgressView("Đang giải mã video...")
+                    .foregroundColor(.white)
+            }
+        }
+        .onAppear {
+            prepareVideo()
+        }
+        .onDisappear {
+            if let temp = tempDecryptedURL {
+                try? FileManager.default.removeItem(at: temp)
+                tempDecryptedURL = nil
+            }
+        }
+    }
+
+    private func prepareVideo() {
+        if !mediaItem.isPrivateVault || !VaultCryptoService.shared.isEncryptedFile(at: mediaItem.url) {
+            playableURL = mediaItem.url
+            return
+        }
+        let itemURL = mediaItem.url
+        Task.detached(priority: .userInitiated) {
+            if let decURL = try? VaultCryptoService.shared.decryptToEphemeralTempFile(from: itemURL) {
+                await MainActor.run {
+                    self.tempDecryptedURL = (decURL != itemURL) ? decURL : nil
+                    self.playableURL = decURL
+                }
             }
         }
     }
@@ -238,10 +290,10 @@ struct FullScreenMediaPagerView: View {
                     ForEach(Array(items.enumerated()), id: \.element.id) { idx, media in
                         Group {
                             if media.isVideo {
-                                FullScreenVideoPlayerRepresentable(videoURL: media.url)
+                                VaultVideoContainerView(mediaItem: media)
                                     .ignoresSafeArea()
                             } else {
-                                ZoomableImageScrollView(imageURL: media.url) {
+                                ZoomableImageScrollView(mediaItem: media) {
                                     withAnimation(.easeInOut(duration: 0.2)) {
                                         showChrome.toggle()
                                     }
@@ -319,11 +371,13 @@ struct FullScreenMediaPagerView: View {
 
                     // Bottom Apple Photos Toolbar
                     HStack(spacing: 32) {
-                        Button {
-                            shareURLItem = PreviewableFileItem(url: active.url)
-                        } label: {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.title3)
+                        if !active.isPrivateVault {
+                            Button {
+                                shareURLItem = PreviewableFileItem(url: active.url)
+                            } label: {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.title3)
+                            }
                         }
 
                         Button {
@@ -342,11 +396,13 @@ struct FullScreenMediaPagerView: View {
                                 .foregroundColor(isSlideshowPlaying ? .green : .primary)
                         }
 
-                        Button {
-                            exportSingleToApplePhotos(active)
-                        } label: {
-                            Image(systemName: "photo.badge.plus")
-                                .font(.title3)
+                        if !active.isPrivateVault {
+                            Button {
+                                exportSingleToApplePhotos(active)
+                            } label: {
+                                Image(systemName: "photo.badge.plus")
+                                    .font(.title3)
+                            }
                         }
 
                         Button(role: .destructive) {

@@ -1,5 +1,10 @@
 import SwiftUI
 
+struct PasscodeTierSheetItem: Identifiable {
+    let id = UUID()
+    let tier: PasscodeTier
+}
+
 struct SyncAndSettingsConsoleView: View {
     @Environment(\.presentationMode) private var presentationMode
 
@@ -40,7 +45,7 @@ struct UnifiedSettingsView: View {
 
     var onClose: (() -> Void)? = nil
 
-    @State private var showChangePinSheet: Bool = false
+    @State private var changePinTierSheet: PasscodeTierSheetItem? = nil
     @State private var manualAccessToken: String = ""
     @State private var manualRefreshToken: String = ""
     @State private var showManualTokenSection: Bool = false
@@ -51,16 +56,41 @@ struct UnifiedSettingsView: View {
         NavigationView {
             Form {
                 Section(
-                    header: Text("Khoá Bảo mật & Riêng tư"),
-                    footer: Text("Ứng dụng tự động khoá ngay khi thoát ra màn hình chính hoặc tắt màn hình iPad, đồng thời che mờ hình thu nhỏ ở giao diện đa nhiệm.")
+                    header: Text("Hệ thống Bảo mật 3 Tầng Passcode"),
+                    footer: Text("• Tầng 1: Passcode khoá màn hình iPad.\n• Tầng 2: Passcode mở ứng dụng iPadSync (xem Thư viện Công khai).\n• Tầng 3: Passcode độc lập giải mã AES-256 cho Tab Thư viện Riêng tư (bắt buộc khác Tầng 2).")
                 ) {
                     Button {
-                        showChangePinSheet = true
+                        changePinTierSheet = PasscodeTierSheetItem(tier: .appEntry)
                     } label: {
-                        Label("Đổi mã Passcode (\(lockManager.pinLength) chữ số)", systemImage: "key.fill")
+                        HStack {
+                            Label("Tầng 2: Đổi Passcode mở App (\(lockManager.pinLength) số)", systemImage: "key.fill")
+                            Spacer()
+                            Text("Đã bật")
+                                .font(.caption)
+                                .foregroundColor(.green)
+                        }
                     }
 
-                    Toggle("Mở khoá nhanh bằng \(lockManager.biometricTypeDescription)", isOn: $lockManager.biometricsEnabled)
+                    Toggle("Cho phép dùng \(lockManager.biometricTypeDescription) ở Tầng 2", isOn: $lockManager.biometricsEnabled)
+
+                    Button {
+                        changePinTierSheet = PasscodeTierSheetItem(tier: .privateLibrary)
+                    } label: {
+                        HStack {
+                            Label(
+                                lockManager.isPrivatePasscodeSet
+                                    ? "Tầng 3: Đổi Passcode Thư viện Riêng tư (\(lockManager.privatePinLength) số)"
+                                    : "Tầng 3: Thiết lập Passcode Thư viện Riêng tư",
+                                systemImage: "lock.shield.fill"
+                            )
+                            Spacer()
+                            Text(lockManager.isPrivatePasscodeSet ? "Đã mã hoá" : "Chưa đặt")
+                                .font(.caption)
+                                .foregroundColor(lockManager.isPrivatePasscodeSet ? .purple : .orange)
+                        }
+                    }
+
+                    Toggle("Tự khoá lại Tab Riêng tư ngay khi chuyển về Tab Công khai", isOn: $lockManager.autoLockPrivateOnTabSwitch)
 
                     Button {
                         onClose?()
@@ -68,7 +98,7 @@ struct UnifiedSettingsView: View {
                             lockManager.lockImmediately()
                         }
                     } label: {
-                        Label("Khoá ứng dụng ngay bây giờ", systemImage: "lock.fill")
+                        Label("Khoá toàn bộ ứng dụng ngay bây giờ", systemImage: "lock.fill")
                     }
                 }
 
@@ -189,8 +219,8 @@ struct UnifiedSettingsView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showChangePinSheet) {
-                ChangePasscodeSheetView()
+            .sheet(item: $changePinTierSheet) { item in
+                ChangePasscodeSheetView(tier: item.tier)
                     .environmentObject(lockManager)
             }
             .alert(isPresented: $showAlert) {

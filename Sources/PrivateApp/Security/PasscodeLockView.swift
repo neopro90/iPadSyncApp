@@ -4,6 +4,8 @@ import UIKit
 struct PasscodeGateView: View {
     @EnvironmentObject private var lockManager: PasscodeLockManager
 
+    let tier: PasscodeTier
+
     @State private var enteredDigits: String = ""
     @State private var firstSetupPin: String = ""
     @State private var setupStepConfirming: Bool = false
@@ -12,29 +14,47 @@ struct PasscodeGateView: View {
     @State private var shakeOffset: CGFloat = 0
     @State private var didTriggerAutoBio: Bool = false
 
+    init(tier: PasscodeTier = .appEntry) {
+        self.tier = tier
+    }
+
+    private var isConfigured: Bool {
+        tier == .appEntry ? lockManager.isPasscodeSet : lockManager.isPrivatePasscodeSet
+    }
+
+    private var configuredLength: Int {
+        tier == .appEntry ? lockManager.pinLength : lockManager.privatePinLength
+    }
+
     private var activeTargetLength: Int {
-        lockManager.isPasscodeSet ? lockManager.pinLength : selectedSetupLength
+        isConfigured ? configuredLength : selectedSetupLength
     }
 
     var body: some View {
         ZStack {
             LinearGradient(
-                colors: [
-                    Color(red: 0.07, green: 0.08, blue: 0.14),
-                    Color(red: 0.12, green: 0.15, blue: 0.26)
-                ],
+                colors: tier == .appEntry
+                    ? [Color(red: 0.07, green: 0.09, blue: 0.16), Color(red: 0.11, green: 0.16, blue: 0.28)]
+                    : [Color(red: 0.10, green: 0.06, blue: 0.18), Color(red: 0.22, green: 0.10, blue: 0.34)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 26) {
+            VStack(spacing: 22) {
                 Spacer()
 
-                Image(systemName: lockManager.isPasscodeSet ? "lock.shield.fill" : "key.fill")
-                    .font(.system(size: 46))
+                Image(systemName: tierIcon)
+                    .font(.system(size: 44))
                     .foregroundColor(.white)
-                    .padding(.bottom, 4)
+
+                Text(tierBadgeText)
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.16))
+                    .foregroundColor(.white)
+                    .cornerRadius(8)
 
                 Text(headerTitle)
                     .font(.title2.weight(.semibold))
@@ -42,11 +62,11 @@ struct PasscodeGateView: View {
 
                 Text(subtitleText)
                     .font(.subheadline)
-                    .foregroundColor(Color.white.opacity(0.72))
+                    .foregroundColor(Color.white.opacity(0.75))
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 32)
 
-                if !lockManager.isPasscodeSet && !setupStepConfirming {
+                if !isConfigured && !setupStepConfirming {
                     Picker("Độ dài PIN", selection: $selectedSetupLength) {
                         Text("PIN 4 số").tag(4)
                         Text("PIN 6 số").tag(6)
@@ -59,7 +79,6 @@ struct PasscodeGateView: View {
                     }
                 }
 
-                // PIN Dots
                 HStack(spacing: 18) {
                     ForEach(0..<activeTargetLength, id: \.self) { idx in
                         Circle()
@@ -71,19 +90,20 @@ struct PasscodeGateView: View {
                     }
                 }
                 .offset(x: shakeOffset)
-                .padding(.vertical, 8)
+                .padding(.vertical, 6)
 
                 if let err = errorHint {
                     Text(err)
                         .font(.footnote.weight(.medium))
-                        .foregroundColor(Color(red: 1.0, green: 0.45, blue: 0.45))
+                        .foregroundColor(Color(red: 1.0, green: 0.50, blue: 0.50))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
                 } else {
                     Text(" ")
                         .font(.footnote)
                 }
 
-                // Numeric Keypad
-                VStack(spacing: 16) {
+                VStack(spacing: 15) {
                     ForEach([[1, 2, 3], [4, 5, 6], [7, 8, 9]], id: \.self) { row in
                         HStack(spacing: 24) {
                             ForEach(row, id: \.self) { num in
@@ -95,18 +115,18 @@ struct PasscodeGateView: View {
                     }
 
                     HStack(spacing: 24) {
-                        if lockManager.isPasscodeSet && lockManager.canUseBiometrics {
+                        if tier == .appEntry && isConfigured && lockManager.canUseBiometrics {
                             Button {
-                                Task { await lockManager.unlockWithBiometrics() }
+                                Task { await lockManager.unlockAppWithBiometrics() }
                             } label: {
                                 Image(systemName: lockManager.biometricTypeDescription == "Face ID" ? "faceid" : "touchid")
                                     .font(.title2)
                                     .foregroundColor(.white)
-                                    .frame(width: 74, height: 74)
+                                    .frame(width: 72, height: 72)
                                     .background(Color.white.opacity(0.10))
                                     .clipShape(Circle())
                             }
-                        } else if !lockManager.isPasscodeSet && setupStepConfirming {
+                        } else if !isConfigured && setupStepConfirming {
                             Button {
                                 setupStepConfirming = false
                                 firstSetupPin = ""
@@ -116,10 +136,10 @@ struct PasscodeGateView: View {
                                 Text("Đặt lại")
                                     .font(.footnote.weight(.semibold))
                                     .foregroundColor(.white)
-                                    .frame(width: 74, height: 74)
+                                    .frame(width: 72, height: 72)
                             }
                         } else {
-                            Color.clear.frame(width: 74, height: 74)
+                            Color.clear.frame(width: 72, height: 72)
                         }
 
                         keypadButton(label: "0") {
@@ -134,43 +154,76 @@ struct PasscodeGateView: View {
                             Image(systemName: "delete.left.fill")
                                 .font(.title3)
                                 .foregroundColor(.white)
-                                .frame(width: 74, height: 74)
+                                .frame(width: 72, height: 72)
                         }
                     }
                 }
-                .padding(.top, 6)
 
                 Spacer()
             }
             .padding()
         }
         .onAppear {
-            if lockManager.isPasscodeSet && !didTriggerAutoBio {
+            enteredDigits = ""
+            errorHint = nil
+            if tier == .appEntry && isConfigured && !didTriggerAutoBio {
                 didTriggerAutoBio = true
                 Task {
-                    await lockManager.unlockWithBiometrics()
+                    await lockManager.unlockAppWithBiometrics()
                 }
             }
         }
     }
 
-    private var headerTitle: String {
-        if lockManager.isPasscodeSet {
-            return "Nhập Passcode để mở Ảnh"
+    private var tierIcon: String {
+        switch tier {
+        case .appEntry:
+            return isConfigured ? "lock.fill" : "key.fill"
+        case .privateLibrary:
+            return isConfigured ? "lock.shield.fill" : "key.radiowaves.forward.fill"
         }
-        return setupStepConfirming ? "Xác nhận lại mã Passcode" : "Tạo mã Passcode bảo vệ"
+    }
+
+    private var tierBadgeText: String {
+        switch tier {
+        case .appEntry:
+            return "BẢO MẬT TẦNG 2 • MỞ ỨNG DỤNG"
+        case .privateLibrary:
+            return "BẢO MẬT TẦNG 3 • KHO MÃ HOÁ AES-256"
+        }
+    }
+
+    private var headerTitle: String {
+        switch tier {
+        case .appEntry:
+            if isConfigured { return "Nhập Passcode mở iPadSync" }
+            return setupStepConfirming ? "Xác nhận Passcode mở App" : "Tạo Passcode mở iPadSync (Tầng 2)"
+        case .privateLibrary:
+            if isConfigured { return "Mở khoá Thư viện Riêng tư" }
+            return setupStepConfirming ? "Xác nhận Passcode Riêng tư" : "Thiết lập Passcode Riêng tư (Tầng 3)"
+        }
     }
 
     private var subtitleText: String {
-        if lockManager.isPasscodeSet {
-            if lockManager.isInCooldown {
-                return "Nhập sai quá 5 lần. Vui lòng thử lại sau \(lockManager.remainingCooldownSeconds) giây."
-            }
-            return "Dữ liệu riêng tư được ẩn hoàn toàn khỏi ứng dụng Ảnh & Tệp bên ngoài."
+        if lockManager.isInCooldown(for: tier) {
+            return "Nhập sai quá 5 lần. Vui lòng thử lại sau \(lockManager.remainingCooldownSeconds(for: tier)) giây."
         }
-        return setupStepConfirming
-            ? "Nhập lại mã PIN \(selectedSetupLength) số bạn vừa chọn."
-            : "Thiết lập mã PIN cho lần đầu sử dụng để bảo vệ kho ảnh riêng tư trên iPad."
+        switch tier {
+        case .appEntry:
+            if isConfigured {
+                return "Mở khoá để truy cập Thư viện Công khai và Cài đặt đồng bộ."
+            }
+            return setupStepConfirming
+                ? "Nhập lại mã PIN \(selectedSetupLength) số mở ứng dụng."
+                : "Mã PIN này dùng khi mở ứng dụng (chỉ xem được Thư viện Công khai)."
+        case .privateLibrary:
+            if isConfigured {
+                return "Nhập Passcode riêng của Thư viện Riêng tư để giải mã AES-256 và xem ảnh/video ẩn."
+            }
+            return setupStepConfirming
+                ? "Nhập lại mã PIN \(selectedSetupLength) số cho Thư viện Riêng tư."
+                : "Bắt buộc đặt KHÁC với Passcode mở ứng dụng để tạo lớp bảo vệ thứ 3 độc lập."
+        }
     }
 
     private func keypadButton(label: String, action: @escaping () -> Void) -> some View {
@@ -178,15 +231,15 @@ struct PasscodeGateView: View {
             Text(label)
                 .font(.system(size: 28, weight: .medium, design: .rounded))
                 .foregroundColor(.white)
-                .frame(width: 74, height: 74)
+                .frame(width: 72, height: 72)
                 .background(Color.white.opacity(0.14))
                 .clipShape(Circle())
         }
     }
 
     private func appendDigit(_ digit: String) {
-        if lockManager.isPasscodeSet && lockManager.isInCooldown {
-            errorHint = "Tạm khoá \(lockManager.remainingCooldownSeconds)s do nhập sai nhiều lần."
+        if isConfigured && lockManager.isInCooldown(for: tier) {
+            errorHint = "Tạm khoá \(lockManager.remainingCooldownSeconds(for: tier))s do nhập sai nhiều lần."
             triggerShake()
             return
         }
@@ -203,32 +256,59 @@ struct PasscodeGateView: View {
     }
 
     private func handleCompletePin(_ candidate: String) {
-        if lockManager.isPasscodeSet {
-            if lockManager.verifyAndUnlock(pin: candidate) {
+        if isConfigured {
+            let unlocked: Bool
+            switch tier {
+            case .appEntry:
+                unlocked = lockManager.verifyAndUnlockApp(pin: candidate)
+            case .privateLibrary:
+                unlocked = lockManager.verifyAndUnlockPrivateLibrary(pin: candidate)
+            }
+            if unlocked {
                 enteredDigits = ""
                 errorHint = nil
             } else {
                 enteredDigits = ""
-                errorHint = lockManager.isInCooldown
+                errorHint = lockManager.isInCooldown(for: tier)
                     ? "Nhập sai quá 5 lần. Tạm khoá 30 giây."
-                    : "Mã Passcode không đúng. Vui lòng thử lại."
+                    : "Mã Passcode không đúng."
                 triggerShake()
             }
         } else {
             if !setupStepConfirming {
+                if tier == .privateLibrary && lockManager.isPasscodeSet && lockManager.matchesAppPasscode(candidate) {
+                    enteredDigits = ""
+                    errorHint = "Mã PIN Riêng tư (Tầng 3) phải KHÁC với mã PIN mở ứng dụng (Tầng 2)!"
+                    triggerShake()
+                    return
+                }
                 firstSetupPin = candidate
                 enteredDigits = ""
                 setupStepConfirming = true
             } else {
-                if candidate == firstSetupPin {
-                    lockManager.setNewPasscode(candidate, length: selectedSetupLength)
-                    enteredDigits = ""
-                    firstSetupPin = ""
-                    setupStepConfirming = false
-                } else {
+                guard candidate == firstSetupPin else {
                     enteredDigits = ""
                     errorHint = "Mã xác nhận không khớp. Hãy thử lại."
                     triggerShake()
+                    return
+                }
+                let errMsg: String?
+                switch tier {
+                case .appEntry:
+                    errMsg = lockManager.setAppPasscode(candidate, length: selectedSetupLength)
+                case .privateLibrary:
+                    errMsg = lockManager.setPrivateLibraryPasscode(candidate, length: selectedSetupLength)
+                }
+                if let errMsg = errMsg {
+                    enteredDigits = ""
+                    firstSetupPin = ""
+                    setupStepConfirming = false
+                    errorHint = errMsg
+                    triggerShake()
+                } else {
+                    enteredDigits = ""
+                    firstSetupPin = ""
+                    setupStepConfirming = false
                 }
             }
         }
@@ -237,9 +317,7 @@ struct PasscodeGateView: View {
     private func triggerShake() {
         let generator = UINotificationFeedbackGenerator()
         generator.notificationOccurred(.error)
-        withAnimation(.default) {
-            shakeOffset = -14
-        }
+        withAnimation(.default) { shakeOffset = -14 }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) {
             withAnimation(.default) { shakeOffset = 14 }
         }
@@ -253,21 +331,29 @@ struct ChangePasscodeSheetView: View {
     @EnvironmentObject private var lockManager: PasscodeLockManager
     @Environment(\.presentationMode) private var presentationMode
 
+    let tier: PasscodeTier
+
     @State private var currentPin: String = ""
     @State private var newPin: String = ""
     @State private var confirmPin: String = ""
     @State private var pinLength: Int = 4
     @State private var errorMessage: String? = nil
 
+    private var isAlreadyConfigured: Bool {
+        tier == .appEntry ? lockManager.isPasscodeSet : lockManager.isPrivatePasscodeSet
+    }
+
     var body: some View {
         NavigationView {
             Form {
-                Section(header: Text("Xác thực hiện tại")) {
-                    SecureField("Nhập Passcode hiện tại", text: $currentPin)
-                        .keyboardType(.numberPad)
+                if isAlreadyConfigured {
+                    Section(header: Text("Xác thực mã hiện tại")) {
+                        SecureField("Nhập Passcode hiện tại", text: $currentPin)
+                            .keyboardType(.numberPad)
+                    }
                 }
 
-                Section(header: Text("Mã Passcode mới")) {
+                Section(header: Text(tier == .appEntry ? "Passcode mở App mới (Tầng 2)" : "Passcode Thư viện Riêng tư mới (Tầng 3)")) {
                     Picker("Độ dài mã PIN", selection: $pinLength) {
                         Text("4 chữ số").tag(4)
                         Text("6 chữ số").tag(6)
@@ -288,7 +374,7 @@ struct ChangePasscodeSheetView: View {
                     }
                 }
             }
-            .navigationTitle("Đổi mã Passcode")
+            .navigationTitle(tier == .appEntry ? "Passcode mở App (Tầng 2)" : "Passcode Riêng tư (Tầng 3)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -299,17 +385,23 @@ struct ChangePasscodeSheetView: View {
                 }
             }
             .onAppear {
-                pinLength = lockManager.pinLength
+                pinLength = (tier == .appEntry) ? lockManager.pinLength : lockManager.privatePinLength
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
     }
 
     private func applyChange() {
-        guard lockManager.verifyCurrentPasscode(currentPin) else {
-            errorMessage = "Mã Passcode hiện tại không chính xác."
-            return
+        if isAlreadyConfigured {
+            let validCurrent = (tier == .appEntry)
+                ? lockManager.matchesAppPasscode(currentPin)
+                : lockManager.matchesPrivatePasscode(currentPin)
+            guard validCurrent else {
+                errorMessage = "Mã Passcode hiện tại không chính xác."
+                return
+            }
         }
+
         let digitsOnly = newPin.allSatisfy(\.isNumber)
         guard digitsOnly && newPin.count == pinLength else {
             errorMessage = "Mã PIN mới phải gồm đúng \(pinLength) chữ số."
@@ -319,8 +411,20 @@ struct ChangePasscodeSheetView: View {
             errorMessage = "Mã PIN xác nhận không khớp."
             return
         }
-        lockManager.setNewPasscode(newPin, length: pinLength)
-        presentationMode.wrappedValue.dismiss()
+
+        let err: String?
+        switch tier {
+        case .appEntry:
+            err = lockManager.setAppPasscode(newPin, length: pinLength)
+        case .privateLibrary:
+            err = lockManager.setPrivateLibraryPasscode(newPin, length: pinLength)
+        }
+
+        if let err = err {
+            errorMessage = err
+        } else {
+            presentationMode.wrappedValue.dismiss()
+        }
     }
 }
 
@@ -333,7 +437,7 @@ struct PrivacyAppSwitcherShieldView: View {
                 Image(systemName: "lock.shield.fill")
                     .font(.system(size: 54))
                     .foregroundColor(.white)
-                Text("Đã khoá bảo vệ riêng tư")
+                Text("Đã khoá bảo vệ 3 tầng")
                     .font(.headline)
                     .foregroundColor(.white)
             }

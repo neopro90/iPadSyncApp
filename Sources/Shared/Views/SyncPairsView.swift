@@ -82,9 +82,11 @@ struct SyncPairsView: View {
             }
             .sheet(isPresented: $showAddSheet) {
                 AddEditSyncPairView(existingPair: nil)
+                    .environmentObject(PasscodeLockManager.shared)
             }
             .sheet(item: $editingPair) { pair in
                 AddEditSyncPairView(existingPair: pair)
+                    .environmentObject(PasscodeLockManager.shared)
             }
             .confirmationDialog(
                 "Xoá cấu hình đồng bộ \"\(pairPendingDelete?.title ?? "")\"?",
@@ -251,7 +253,7 @@ struct SyncPairsView: View {
                 .buttonStyle(.borderless)
                 .disabled(syncStore.isSyncing)
 
-                if pair.privacyMode == .applePhotosPublic {
+                if pair.privacyMode == .publicFolder && pair.exportPublicToApplePhotos {
                     Button {
                         syncStore.importExistingLocalFilesToPhotos(pair)
                     } label: {

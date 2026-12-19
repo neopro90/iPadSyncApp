@@ -1,19 +1,16 @@
 import SwiftUI
 
+enum GalleryVaultTab: String, Hashable {
+    case publicTab
+    case privateTab
+}
+
 enum PhotosPrimarySection: String, CaseIterable, Identifiable {
     case library = "Thư viện"
     case albums = "Album"
     case favorites = "Yêu thích"
 
     var id: String { rawValue }
-
-    var icon: String {
-        switch self {
-        case .library: return "photo.fill.on.rectangle.fill"
-        case .albums: return "rectangle.stack.fill"
-        case .favorites: return "heart.fill"
-        }
-    }
 }
 
 struct FullScreenViewerPayload: Identifiable {
@@ -27,6 +24,77 @@ struct ApplePhotosMainView: View {
     @EnvironmentObject private var syncStore: SyncStore
     @EnvironmentObject private var lockManager: PasscodeLockManager
 
+    @State private var activeVaultTab: GalleryVaultTab = .publicTab
+    @State private var showSyncSettingsModal: Bool = false
+
+    var body: some View {
+        TabView(selection: $activeVaultTab) {
+            // TAB 1: PUBLIC LIBRARY & ALBUMS
+            SingleVaultGalleryPaneView(
+                isPrivateVaultPane: false,
+                onOpenSettings: { showSyncSettingsModal = true }
+            )
+            .tabItem {
+                Label("Thư viện Công khai", systemImage: "photo.on.rectangle")
+            }
+            .tag(GalleryVaultTab.publicTab)
+
+            // TAB 2: PRIVATE ENCRYPTED LIBRARY & ALBUMS (Protected by Tier-3 Passcode)
+            Group {
+                if lockManager.isPrivatePasscodeSet && lockManager.isPrivateLibraryUnlocked {
+                    SingleVaultGalleryPaneView(
+                        isPrivateVaultPane: true,
+                        onOpenSettings: { showSyncSettingsModal = true }
+                    )
+                } else {
+                    ZStack(alignment: .topTrailing) {
+                        PasscodeGateView(tier: .privateLibrary)
+                            .environmentObject(lockManager)
+
+                        Button {
+                            showSyncSettingsModal = true
+                        } label: {
+                            Image(systemName: "gearshape.fill")
+                                .font(.body)
+                                .foregroundColor(.white.opacity(0.85))
+                                .padding(12)
+                                .background(Color.white.opacity(0.15))
+                                .clipShape(Circle())
+                        }
+                        .padding(.top, 14)
+                        .padding(.trailing, 18)
+                    }
+                }
+            }
+            .tabItem {
+                Label("Thư viện Riêng tư", systemImage: "lock.shield.fill")
+            }
+            .tag(GalleryVaultTab.privateTab)
+        }
+        .onChange(of: activeVaultTab) { newTab in
+            if newTab == .publicTab && lockManager.autoLockPrivateOnTabSwitch {
+                lockManager.lockPrivateLibrary()
+            }
+        }
+        .sheet(isPresented: $showSyncSettingsModal) {
+            SyncAndSettingsConsoleView()
+                .environmentObject(syncStore)
+                .environmentObject(indexer)
+                .environmentObject(lockManager)
+                .environmentObject(StorageQuotaManager.shared)
+                .environmentObject(GoogleOAuthService.shared)
+        }
+    }
+}
+
+struct SingleVaultGalleryPaneView: View {
+    @EnvironmentObject private var indexer: MediaGalleryIndexer
+    @EnvironmentObject private var syncStore: SyncStore
+    @EnvironmentObject private var lockManager: PasscodeLockManager
+
+    let isPrivateVaultPane: Bool
+    let onOpenSettings: () -> Void
+
     @State private var primarySection: PhotosPrimarySection = .library
     @State private var mediaFilter: GalleryMediaFilter = .all
     @State private var columnCount: Int = 5
@@ -35,16 +103,23 @@ struct ApplePhotosMainView: View {
     @State private var isSelectionMode: Bool = false
     @State private var selectedKeys: Set<String> = []
     @State private var viewerPayload: FullScreenViewerPayload? = nil
-    @State private var showSyncSettingsModal: Bool = false
     @State private var showBatchDeleteConfirm: Bool = false
+
+    private var paneAllItems: [VaultMediaItem] {
+        isPrivateVaultPane ? indexer.privateItems : indexer.publicItems
+    }
+
+    private var paneAlbums: [VaultAlbum] {
+        isPrivateVaultPane ? indexer.privateAlbums : indexer.publicAlbums
+    }
 
     private var filteredLibraryItems: [VaultMediaItem] {
         let base: [VaultMediaItem]
         switch primarySection {
         case .library, .albums:
-            base = indexer.allItems
+            base = paneAllItems
         case .favorites:
-            base = indexer.favoriteItems
+            base = indexer.favoriteItems(isPrivate: isPrivateVaultPane)
         }
 
         return base.filter { item in
@@ -61,10 +136,14 @@ struct ApplePhotosMainView: View {
         }
     }
 
+    private var navTitle: String {
+        let prefix = isPrivateVaultPane ? "Riêng tư" : "Công khai"
+        return "\(prefix) • \(primarySection.rawValue)"
+    }
+
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
-                // Live sync progress ribbon right below header when background sync is active
                 if syncStore.isSyncing {
                     HStack(spacing: 8) {
                         ProgressView()
@@ -89,7 +168,7 @@ struct ApplePhotosMainView: View {
                     .background(Color(UIColor.secondarySystemBackground))
                 }
 
-                // Sub-bar: Section Switcher (Thư viện | Album | Yêu thích) + Media Filter
+                // Sub-bar: Thư viện | Album | Yêu thích + Media Filter
                 HStack(spacing: 12) {
                     Picker("Chế độ xem", selection: $primarySection) {
                         ForEach(PhotosPrimarySection.allCases) { sec in
@@ -97,7 +176,7 @@ struct ApplePhotosMainView: View {
                         }
                     }
                     .pickerStyle(SegmentedPickerStyle())
-                    .frame(maxWidth: 340)
+                    .frame(maxWidth: 330)
 
                     Spacer()
 
@@ -117,7 +196,6 @@ struct ApplePhotosMainView: View {
 
                 Divider()
 
-                // Main Content Area
                 if primarySection == .albums {
                     albumsGridView
                 } else {
@@ -126,16 +204,15 @@ struct ApplePhotosMainView: View {
                         columnCount: columnCount,
                         isSelectionMode: isSelectionMode,
                         selectedKeys: $selectedKeys,
-                        emptyTitle: primarySection == .favorites ? "Chưa có ảnh Yêu thích" : "Chưa có Ảnh hoặc Video nào",
-                        emptySubtitle: "Bấm nút Cài đặt (⚙️) nhỏ ở góc trên bên phải để thêm thư mục đồng bộ từ SMB hoặc Google Drive.",
-                        onOpenSettings: { showSyncSettingsModal = true },
+                        emptyTitle: emptyStateTitle,
+                        emptySubtitle: emptyStateSubtitle,
+                        onOpenSettings: onOpenSettings,
                         onTapItem: { tappedList, idx in
                             viewerPayload = FullScreenViewerPayload(items: tappedList, startIndex: idx)
                         }
                     )
                 }
 
-                // Multi-select Bottom Action Bar
                 if isSelectionMode {
                     Divider()
                     HStack {
@@ -163,18 +240,26 @@ struct ApplePhotosMainView: View {
                     .background(.ultraThinMaterial)
                 }
             }
-            .navigationTitle(primarySection.rawValue)
+            .navigationTitle(navTitle)
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $searchText, prompt: "Tìm ảnh, video hoặc tên Album")
+            .searchable(text: $searchText, prompt: "Tìm ảnh, video hoặc Album")
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarLeading) {
                     Button {
-                        lockManager.lockImmediately()
+                        if isPrivateVaultPane {
+                            lockManager.lockPrivateLibrary()
+                        } else {
+                            lockManager.lockImmediately()
+                        }
                     } label: {
-                        Image(systemName: "lock.fill")
-                            .font(.subheadline)
+                        HStack(spacing: 4) {
+                            Image(systemName: isPrivateVaultPane ? "lock.shield.fill" : "lock.fill")
+                            if isPrivateVaultPane {
+                                Text("Khoá Tab")
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
                     }
-                    .help("Khoá ngay lập tức")
 
                     if !syncStore.syncPairs.isEmpty {
                         Button {
@@ -224,10 +309,8 @@ struct ApplePhotosMainView: View {
                         .font(.subheadline.weight(.medium))
                     }
 
-                    // Small corner Settings button to configure SMB / Google Drive Sync & Security!
-                    Button {
-                        showSyncSettingsModal = true
-                    } label: {
+                    // Small corner Settings gear icon
+                    Button(action: onOpenSettings) {
                         Image(systemName: "gearshape.fill")
                             .font(.subheadline)
                     }
@@ -237,21 +320,13 @@ struct ApplePhotosMainView: View {
                 FullScreenMediaPagerView(items: payload.items, currentIndex: payload.startIndex)
                     .environmentObject(indexer)
             }
-            .sheet(isPresented: $showSyncSettingsModal) {
-                SyncAndSettingsConsoleView()
-                    .environmentObject(syncStore)
-                    .environmentObject(indexer)
-                    .environmentObject(lockManager)
-                    .environmentObject(StorageQuotaManager.shared)
-                    .environmentObject(GoogleOAuthService.shared)
-            }
             .confirmationDialog(
                 "Xoá \(selectedKeys.count) mục đã chọn khỏi iPad?",
                 isPresented: $showBatchDeleteConfirm,
                 titleVisibility: .visible
             ) {
                 Button("Xoá \(selectedKeys.count) mục", role: .destructive) {
-                    let targets = indexer.allItems.filter { selectedKeys.contains($0.storageKey) }
+                    let targets = paneAllItems.filter { selectedKeys.contains($0.storageKey) }
                     indexer.deleteItems(targets)
                     selectedKeys.removeAll()
                     isSelectionMode = false
@@ -262,24 +337,37 @@ struct ApplePhotosMainView: View {
         .navigationViewStyle(StackNavigationViewStyle())
     }
 
+    private var emptyStateTitle: String {
+        if primarySection == .favorites {
+            return "Chưa có mục Yêu thích"
+        }
+        return isPrivateVaultPane ? "Thư viện Riêng tư đang trống" : "Thư viện Công khai đang trống"
+    }
+
+    private var emptyStateSubtitle: String {
+        if isPrivateVaultPane {
+            return "Bấm nút ⚙️ nhỏ ở góc trên bên phải -> thêm thư mục đồng bộ và tích chọn '2. Riêng tư (Mã hoá AES-256)'."
+        } else {
+            return "Bấm nút ⚙️ nhỏ ở góc trên bên phải -> thêm thư mục đồng bộ và tích chọn '1. Công khai'."
+        }
+    }
+
     private var albumsGridView: some View {
         ScrollView {
-            if indexer.albums.isEmpty {
+            if paneAlbums.isEmpty {
                 VStack(spacing: 14) {
-                    Image(systemName: "rectangle.stack.badge.plus")
+                    Image(systemName: isPrivateVaultPane ? "lock.rectangle.stack.fill" : "rectangle.stack.badge.plus")
                         .font(.system(size: 48))
                         .foregroundColor(.secondary)
-                    Text("Chưa có Album nào")
+                    Text(isPrivateVaultPane ? "Chưa có Album Riêng tư nào" : "Chưa có Album Công khai nào")
                         .font(.title3.weight(.semibold))
-                    Text("Bấm nút ⚙️ nhỏ ở góc trên phải để thiết lập thư mục đồng bộ SMB hoặc Google Drive.")
+                    Text(emptyStateSubtitle)
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 36)
-                    Button {
-                        showSyncSettingsModal = true
-                    } label: {
-                        Label("Mở Cài đặt Đồng bộ", systemImage: "gearshape.fill")
+                    Button(action: onOpenSettings) {
+                        Label("Mở Cài đặt Đồng bộ (⚙️)", systemImage: "gearshape.fill")
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -288,7 +376,7 @@ struct ApplePhotosMainView: View {
             } else {
                 let cols = [GridItem(.adaptive(minimum: 175, maximum: 230), spacing: 18)]
                 LazyVGrid(columns: cols, spacing: 20) {
-                    ForEach(indexer.albums.filter {
+                    ForEach(paneAlbums.filter {
                         searchText.isEmpty || $0.title.lowercased().contains(searchText.lowercased())
                     }) { album in
                         NavigationLink(
@@ -298,20 +386,18 @@ struct ApplePhotosMainView: View {
                             )
                         ) {
                             VStack(alignment: .leading, spacing: 6) {
-                                ZStack(alignment: .topLeading) {
-                                    if let cover = album.coverItem {
-                                        MediaThumbnailCellView(
-                                            item: cover,
-                                            isFavorite: false,
-                                            isSelected: false,
-                                            isSelectionMode: false
-                                        )
-                                        .cornerRadius(12)
-                                    } else {
-                                        RoundedRectangle(cornerRadius: 12)
-                                            .fill(Color(UIColor.secondarySystemBackground))
-                                            .aspectRatio(1, contentMode: .fit)
-                                    }
+                                if let cover = album.coverItem {
+                                    MediaThumbnailCellView(
+                                        item: cover,
+                                        isFavorite: false,
+                                        isSelected: false,
+                                        isSelectionMode: false
+                                    )
+                                    .cornerRadius(12)
+                                } else {
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .fill(Color(UIColor.secondarySystemBackground))
+                                        .aspectRatio(1, contentMode: .fit)
                                 }
 
                                 HStack(spacing: 4) {
@@ -320,7 +406,7 @@ struct ApplePhotosMainView: View {
                                         .foregroundColor(.primary)
                                         .lineLimit(1)
                                     Spacer()
-                                    Image(systemName: album.isPrivate ? "lock.fill" : "globe")
+                                    Image(systemName: album.isPrivate ? "lock.fill" : "photo")
                                         .font(.caption2)
                                         .foregroundColor(album.isPrivate ? .purple : .blue)
                                 }
@@ -445,7 +531,8 @@ struct AlbumDetailGridView: View {
     @State private var viewerPayload: FullScreenViewerPayload? = nil
 
     private var liveItems: [VaultMediaItem] {
-        indexer.albums.first(where: { $0.id == album.id })?.items ?? album.items
+        let pool = album.isPrivate ? indexer.privateAlbums : indexer.publicAlbums
+        return pool.first(where: { $0.id == album.id })?.items ?? album.items
     }
 
     var body: some View {

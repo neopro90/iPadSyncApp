@@ -45,42 +45,62 @@ enum GallerySortOrder: String, CaseIterable, Identifiable {
 actor VaultThumbnailCache {
     static let shared = VaultThumbnailCache()
 
-    private let memoryCache: NSCache<NSString, UIImage> = {
+    private let publicMemoryCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
-        c.countLimit = 450
+        c.countLimit = 400
+        return c
+    }()
+
+    /// RAM-only cache for decrypted private thumbnails — NEVER persisted unencrypted to disk, purged immediately on Private tab lock!
+    private let privateMemoryCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 300
         return c
     }()
 
     private var durationCache: [String: String] = [:]
 
+    func purgePrivateMemoryCache() {
+        privateMemoryCache.removeAllObjects()
+    }
+
     func thumbnail(for item: VaultMediaItem, maxPixelSize: CGFloat = 380) async -> UIImage? {
         let cacheKey = "\(item.storageKey)_\(Int(item.modifiedDate.timeIntervalSince1970))"
-        if let mem = memoryCache.object(forKey: cacheKey as NSString) {
-            return mem
-        }
 
-        let diskURL = diskCacheURL(for: cacheKey)
-        if FileManager.default.fileExists(atPath: diskURL.path),
-           let data = try? Data(contentsOf: diskURL),
-           let diskImg = UIImage(data: data) {
-            memoryCache.setObject(diskImg, forKey: cacheKey as NSString)
-            return diskImg
-        }
-
-        let generated: UIImage?
-        if item.isVideo {
-            generated = generateVideoThumbnail(url: item.url, maxPixelSize: maxPixelSize)
-        } else {
-            generated = generateImageThumbnail(url: item.url, maxPixelSize: maxPixelSize)
-        }
-
-        if let img = generated {
-            memoryCache.setObject(img, forKey: cacheKey as NSString)
-            if let jpg = img.jpegData(compressionQuality: 0.78) {
-                try? jpg.write(to: diskURL, options: .atomic)
+        if item.isPrivateVault {
+            if let mem = privateMemoryCache.object(forKey: cacheKey as NSString) {
+                return mem
             }
+            let generated = generatePrivateThumbnailInRAM(item: item, maxPixelSize: maxPixelSize)
+            if let img = generated {
+                privateMemoryCache.setObject(img, forKey: cacheKey as NSString)
+            }
+            return generated
+        } else {
+            if let mem = publicMemoryCache.object(forKey: cacheKey as NSString) {
+                return mem
+            }
+            let diskURL = diskCacheURL(for: cacheKey)
+            if FileManager.default.fileExists(atPath: diskURL.path),
+               let data = try? Data(contentsOf: diskURL),
+               let diskImg = UIImage(data: data) {
+                publicMemoryCache.setObject(diskImg, forKey: cacheKey as NSString)
+                return diskImg
+            }
+            let generated: UIImage?
+            if item.isVideo {
+                generated = generateVideoThumbnail(url: item.url, maxPixelSize: maxPixelSize)
+            } else {
+                generated = generateImageThumbnailFromURL(url: item.url, maxPixelSize: maxPixelSize)
+            }
+            if let img = generated {
+                publicMemoryCache.setObject(img, forKey: cacheKey as NSString)
+                if let jpg = img.jpegData(compressionQuality: 0.78) {
+                    try? jpg.write(to: diskURL, options: .atomic)
+                }
+            }
+            return generated
         }
-        return generated
     }
 
     func videoDurationText(for item: VaultMediaItem) async -> String? {
@@ -88,7 +108,25 @@ actor VaultThumbnailCache {
         if let cached = durationCache[item.storageKey] {
             return cached
         }
-        let asset = AVURLAsset(url: item.url)
+
+        let targetURL: URL
+        var tempToClean: URL? = nil
+        if item.isPrivateVault && VaultCryptoService.shared.isEncryptedFile(at: item.url) {
+            guard let dec = try? VaultCryptoService.shared.decryptToEphemeralTempFile(from: item.url) else {
+                return nil
+            }
+            targetURL = dec
+            tempToClean = (dec != item.url) ? dec : nil
+        } else {
+            targetURL = item.url
+        }
+        defer {
+            if let temp = tempToClean {
+                try? FileManager.default.removeItem(at: temp)
+            }
+        }
+
+        let asset = AVURLAsset(url: targetURL)
         let seconds = CMTimeGetSeconds(asset.duration)
         guard seconds.isFinite && seconds > 0 else { return nil }
         let total = Int(round(seconds))
@@ -101,13 +139,45 @@ actor VaultThumbnailCache {
         return formatted
     }
 
+    private func generatePrivateThumbnailInRAM(item: VaultMediaItem, maxPixelSize: CGFloat) -> UIImage? {
+        if item.isVideo {
+            guard let tempURL = try? VaultCryptoService.shared.decryptToEphemeralTempFile(from: item.url) else {
+                return nil
+            }
+            defer {
+                if tempURL != item.url {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+            }
+            return generateVideoThumbnail(url: tempURL, maxPixelSize: maxPixelSize)
+        } else {
+            guard let plainData = try? VaultCryptoService.shared.decryptFileToMemory(at: item.url) else {
+                return nil
+            }
+            let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            if let source = CGImageSourceCreateWithData(plainData as CFData, srcOpts as CFDictionary) {
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+                ]
+                if let cgImg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
+                    return UIImage(cgImage: cgImg)
+                }
+            }
+            guard let full = UIImage(data: plainData) else { return nil }
+            return downsampleUIImage(full, maxPixelSize: maxPixelSize)
+        }
+    }
+
     private func diskCacheURL(for key: String) -> URL {
         let digest = SHA256.hash(data: Data(key.utf8))
         let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
         return VaultStorageConfig.thumbnailCacheDirectoryURL().appendingPathComponent("\(hex).jpg")
     }
 
-    private func generateImageThumbnail(url: URL, maxPixelSize: CGFloat) -> UIImage? {
+    private func generateImageThumbnailFromURL(url: URL, maxPixelSize: CGFloat) -> UIImage? {
         let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
         if let source = CGImageSourceCreateWithURL(url as CFURL, srcOpts as CFDictionary) {
             let thumbOpts: [CFString: Any] = [
@@ -120,8 +190,11 @@ actor VaultThumbnailCache {
                 return UIImage(cgImage: cgImg)
             }
         }
-        // Fallback for formats not handled by CGImageSource thumbnailer
         guard let full = UIImage(contentsOfFile: url.path) else { return nil }
+        return downsampleUIImage(full, maxPixelSize: maxPixelSize)
+    }
+
+    private func downsampleUIImage(_ full: UIImage, maxPixelSize: CGFloat) -> UIImage {
         let size = full.size
         guard size.width > 0 && size.height > 0 else { return full }
         let scale = min(1.0, maxPixelSize / max(size.width, size.height))
@@ -152,16 +225,25 @@ actor VaultThumbnailCache {
 final class MediaGalleryIndexer: ObservableObject {
     static let shared = MediaGalleryIndexer()
 
-    @Published private(set) var allItems: [VaultMediaItem] = []
-    @Published private(set) var albums: [VaultAlbum] = []
+    // Public Tab Collections
+    @Published private(set) var publicItems: [VaultMediaItem] = []
+    @Published private(set) var publicAlbums: [VaultAlbum] = []
+
+    // Private Encrypted Tab Collections
+    @Published private(set) var privateItems: [VaultMediaItem] = []
+    @Published private(set) var privateAlbums: [VaultAlbum] = []
+
     @Published private(set) var favoriteKeys: Set<String> = []
     @Published private(set) var isScanning: Bool = false
 
     @Published var sortOrder: GallerySortOrder = .newestFirst {
-        didSet { rebuildSortedCollections(rawItems: rawScannedItems) }
+        didSet {
+            rebuildCollections(rawPublic: rawPublicItems, rawPrivate: rawPrivateItems)
+        }
     }
 
-    private var rawScannedItems: [VaultMediaItem] = []
+    private var rawPublicItems: [VaultMediaItem] = []
+    private var rawPrivateItems: [VaultMediaItem] = []
 
     private static let imageExts: Set<String> = [
         "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff"
@@ -186,52 +268,54 @@ final class MediaGalleryIndexer: ObservableObject {
 
     func reloadLibrary() {
         isScanning = true
-        let privRoot = VaultStorageConfig.privateVaultFoldersRootURL()
         let pubRoot = VaultStorageConfig.publicDocumentsRootURL()
+        let privRoot = VaultStorageConfig.privateVaultFoldersRootURL()
 
         Task.detached(priority: .userInitiated) {
-            var collected: [VaultMediaItem] = []
-            collected.append(contentsOf: Self.scanMediaRoot(rootURL: privRoot, isPrivate: true))
-            collected.append(contentsOf: Self.scanMediaRoot(rootURL: pubRoot, isPrivate: false))
+            VaultCryptoService.shared.encryptAllUnencryptedFilesInPrivateVault()
+            let pubScanned = Self.scanMediaRoot(rootURL: pubRoot, isPrivate: false)
+            let privScanned = Self.scanMediaRoot(rootURL: privRoot, isPrivate: true)
 
             await MainActor.run {
-                self.rawScannedItems = collected
-                self.rebuildSortedCollections(rawItems: collected)
+                self.rawPublicItems = pubScanned
+                self.rawPrivateItems = privScanned
+                self.rebuildCollections(rawPublic: pubScanned, rawPrivate: privScanned)
                 self.isScanning = false
             }
         }
     }
 
-    private func rebuildSortedCollections(rawItems: [VaultMediaItem]) {
-        let sorted: [VaultMediaItem]
+    private func rebuildCollections(rawPublic: [VaultMediaItem], rawPrivate: [VaultMediaItem]) {
+        self.publicItems = applySort(rawPublic)
+        self.publicAlbums = buildAlbums(from: self.publicItems, isPrivate: false)
+
+        self.privateItems = applySort(rawPrivate)
+        self.privateAlbums = buildAlbums(from: self.privateItems, isPrivate: true)
+    }
+
+    private func applySort(_ items: [VaultMediaItem]) -> [VaultMediaItem] {
         switch sortOrder {
         case .newestFirst:
-            sorted = rawItems.sorted { a, b in
+            return items.sorted { a, b in
                 if a.modifiedDate != b.modifiedDate {
                     return a.modifiedDate > b.modifiedDate
                 }
                 return a.name.localizedStandardCompare(b.name) == .orderedAscending
             }
         case .nameAZ:
-            sorted = rawItems.sorted {
+            return items.sorted {
                 $0.name.localizedStandardCompare($1.name) == .orderedAscending
             }
         }
-        self.allItems = sorted
+    }
 
-        var grouped: [String: (title: String, isPrivate: Bool, items: [VaultMediaItem])] = [:]
-        for item in sorted {
-            let key = "\(item.isPrivateVault ? "priv" : "pub")::\(item.albumName)"
-            if var existing = grouped[key] {
-                existing.items.append(item)
-                grouped[key] = existing
-            } else {
-                grouped[key] = (item.albumName, item.isPrivateVault, [item])
-            }
+    private func buildAlbums(from sortedItems: [VaultMediaItem], isPrivate: Bool) -> [VaultAlbum] {
+        var grouped: [String: [VaultMediaItem]] = [:]
+        for item in sortedItems {
+            grouped[item.albumName, default: []].append(item)
         }
-
-        self.albums = grouped.values
-            .map { VaultAlbum(title: $0.title, isPrivate: $0.isPrivate, items: $0.items) }
+        return grouped
+            .map { VaultAlbum(title: $0.key, isPrivate: isPrivate, items: $0.value) }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 
@@ -262,8 +346,12 @@ final class MediaGalleryIndexer: ObservableObject {
             let rel = RemoteItem.normalizeRelativePath(String(fullPath.dropFirst(stdRoot.count)))
             let parts = rel.split(separator: "/").map(String.init)
             let folderParts = parts.dropLast()
-            let albumTitle = folderParts.last ?? (isPrivate ? "Kho Riêng Tư" : "Thư mục Chung")
+            let albumTitle = folderParts.last ?? (isPrivate ? "Kho Riêng Tư" : "Thư viện Chung")
             let storageKey = "\(isPrivate ? "private" : "public")/\(rel)"
+
+            let logicalSize = isPrivate
+                ? VaultCryptoService.shared.logicalPlaintextSize(of: fileURL)
+                : Int64(vals.fileSize ?? 0)
 
             list.append(
                 VaultMediaItem(
@@ -273,7 +361,7 @@ final class MediaGalleryIndexer: ObservableObject {
                     url: fileURL,
                     isVideo: isVid,
                     isPrivateVault: isPrivate,
-                    size: Int64(vals.fileSize ?? 0),
+                    size: logicalSize,
                     modifiedDate: vals.contentModificationDate ?? Date()
                 )
             )
@@ -281,7 +369,7 @@ final class MediaGalleryIndexer: ObservableObject {
         return list
     }
 
-    // MARK: - Favorites & Item Operations
+    // MARK: - Favorites & Deletion
 
     func isFavorite(_ item: VaultMediaItem) -> Bool {
         favoriteKeys.contains(item.storageKey)
@@ -296,8 +384,9 @@ final class MediaGalleryIndexer: ObservableObject {
         saveFavorites()
     }
 
-    var favoriteItems: [VaultMediaItem] {
-        allItems.filter { favoriteKeys.contains($0.storageKey) }
+    func favoriteItems(isPrivate: Bool) -> [VaultMediaItem] {
+        let pool = isPrivate ? privateItems : publicItems
+        return pool.filter { favoriteKeys.contains($0.storageKey) }
     }
 
     func deleteItems(_ targets: [VaultMediaItem]) {
@@ -307,8 +396,9 @@ final class MediaGalleryIndexer: ObservableObject {
             favoriteKeys.remove(item.storageKey)
         }
         saveFavorites()
-        rawScannedItems.removeAll { keysToRemove.contains($0.storageKey) }
-        rebuildSortedCollections(rawItems: rawScannedItems)
+        rawPublicItems.removeAll { keysToRemove.contains($0.storageKey) }
+        rawPrivateItems.removeAll { keysToRemove.contains($0.storageKey) }
+        rebuildCollections(rawPublic: rawPublicItems, rawPrivate: rawPrivateItems)
         StorageQuotaManager.shared.refresh()
     }
 

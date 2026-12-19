@@ -31,35 +31,35 @@ enum SyncProviderType: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 enum SyncPrivacyMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case publicFolder = "apple_photos_public"
     case privateVault = "private_vault"
-    case applePhotosPublic = "apple_photos_public"
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
+        case .publicFolder:
+            return "1. Công khai (Đồng bộ vào Thư viện Công khai)"
         case .privateVault:
-            return "Riêng tư (Ẩn khỏi 'Ảnh' & 'Tệp' Apple — chỉ xem trong app có Passcode)"
-        case .applePhotosPublic:
-            return "Công khai (Đưa thẳng ảnh/video vào ứng dụng 'Ảnh' của Apple)"
+            return "2. Riêng tư (Mã hoá AES-256 vào Thư viện Riêng tư có Passcode riêng)"
         }
     }
 
     var shortBadge: String {
         switch self {
+        case .publicFolder:
+            return "Công khai"
         case .privateVault:
-            return "Riêng tư (Khoá PIN)"
-        case .applePhotosPublic:
-            return "Công khai (Vào Ảnh Apple)"
+            return "Riêng tư (Mã hoá)"
         }
     }
 
     var systemIcon: String {
         switch self {
+        case .publicFolder:
+            return "photo.on.rectangle"
         case .privateVault:
             return "lock.shield.fill"
-        case .applePhotosPublic:
-            return "photo.on.rectangle.angled"
         }
     }
 }
@@ -180,6 +180,7 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
     var conflictPolicy: ConflictResolutionPolicy
     var propagateDeletes: Bool
     var ignoreSystemJunk: Bool
+    var exportPublicToApplePhotos: Bool
     var removeLocalCopyAfterPhotosImport: Bool
     var isEnabled: Bool
     var smbConfig: SMBConnectionConfig?
@@ -189,12 +190,12 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
     var lastSyncSucceeded: Bool?
 
     var autoSaveToPhotosApp: Bool {
-        privacyMode == .applePhotosPublic
+        privacyMode == .publicFolder && exportPublicToApplePhotos
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, provider, localFolderName, privacyMode, direction, conflictPolicy
-        case propagateDeletes, ignoreSystemJunk, autoSaveToPhotosApp, removeLocalCopyAfterPhotosImport
+        case propagateDeletes, ignoreSystemJunk, autoSaveToPhotosApp, exportPublicToApplePhotos, removeLocalCopyAfterPhotosImport
         case isEnabled, smbConfig, driveConfig, lastSyncDate, lastSyncSummary, lastSyncSucceeded
     }
 
@@ -203,11 +204,12 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         title: String,
         provider: SyncProviderType,
         localFolderName: String,
-        privacyMode: SyncPrivacyMode = .privateVault,
+        privacyMode: SyncPrivacyMode = .publicFolder,
         direction: SyncDirectionMode = .twoWay,
         conflictPolicy: ConflictResolutionPolicy = .newestWins,
         propagateDeletes: Bool = true,
         ignoreSystemJunk: Bool = true,
+        exportPublicToApplePhotos: Bool = false,
         removeLocalCopyAfterPhotosImport: Bool = false,
         isEnabled: Bool = true,
         smbConfig: SMBConnectionConfig? = nil,
@@ -225,6 +227,7 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         self.conflictPolicy = conflictPolicy
         self.propagateDeletes = propagateDeletes
         self.ignoreSystemJunk = ignoreSystemJunk
+        self.exportPublicToApplePhotos = exportPublicToApplePhotos
         self.removeLocalCopyAfterPhotosImport = removeLocalCopyAfterPhotosImport
         self.isEnabled = isEnabled
         self.smbConfig = smbConfig
@@ -240,16 +243,16 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         title = try c.decode(String.self, forKey: .title)
         provider = try c.decode(SyncProviderType.self, forKey: .provider)
         localFolderName = SyncPair.sanitizeFolderName(try c.decode(String.self, forKey: .localFolderName))
-        if let decodedPrivacy = try c.decodeIfPresent(SyncPrivacyMode.self, forKey: .privacyMode) {
-            privacyMode = decodedPrivacy
+        if let rawPrivacy = try c.decodeIfPresent(String.self, forKey: .privacyMode) {
+            privacyMode = (rawPrivacy == "private_vault") ? .privateVault : .publicFolder
         } else {
-            let legacyPhotos = try c.decodeIfPresent(Bool.self, forKey: .autoSaveToPhotosApp) ?? false
-            privacyMode = legacyPhotos ? .applePhotosPublic : .privateVault
+            privacyMode = .publicFolder
         }
         direction = try c.decodeIfPresent(SyncDirectionMode.self, forKey: .direction) ?? .twoWay
         conflictPolicy = try c.decodeIfPresent(ConflictResolutionPolicy.self, forKey: .conflictPolicy) ?? .newestWins
         propagateDeletes = try c.decodeIfPresent(Bool.self, forKey: .propagateDeletes) ?? true
         ignoreSystemJunk = try c.decodeIfPresent(Bool.self, forKey: .ignoreSystemJunk) ?? true
+        exportPublicToApplePhotos = try c.decodeIfPresent(Bool.self, forKey: .exportPublicToApplePhotos) ?? false
         removeLocalCopyAfterPhotosImport = try c.decodeIfPresent(Bool.self, forKey: .removeLocalCopyAfterPhotosImport) ?? false
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         smbConfig = try c.decodeIfPresent(SMBConnectionConfig.self, forKey: .smbConfig)
@@ -270,6 +273,7 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         try c.encode(conflictPolicy, forKey: .conflictPolicy)
         try c.encode(propagateDeletes, forKey: .propagateDeletes)
         try c.encode(ignoreSystemJunk, forKey: .ignoreSystemJunk)
+        try c.encode(exportPublicToApplePhotos, forKey: .exportPublicToApplePhotos)
         try c.encode(removeLocalCopyAfterPhotosImport, forKey: .removeLocalCopyAfterPhotosImport)
         try c.encode(isEnabled, forKey: .isEnabled)
         try c.encodeIfPresent(smbConfig, forKey: .smbConfig)
@@ -295,7 +299,7 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         case .privateVault:
             return VaultStorageConfig.privateVaultFoldersRootURL()
                 .appendingPathComponent(sanitized, isDirectory: true)
-        case .applePhotosPublic:
+        case .publicFolder:
             return VaultStorageConfig.publicDocumentsRootURL()
                 .appendingPathComponent(sanitized, isDirectory: true)
         }
@@ -307,7 +311,7 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         case .privateVault:
             return VaultStorageConfig.publicDocumentsRootURL()
                 .appendingPathComponent(sanitized, isDirectory: true)
-        case .applePhotosPublic:
+        case .publicFolder:
             return VaultStorageConfig.privateVaultFoldersRootURL()
                 .appendingPathComponent(sanitized, isDirectory: true)
         }

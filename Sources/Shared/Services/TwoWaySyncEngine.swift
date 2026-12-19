@@ -96,6 +96,19 @@ final class SyncStore: ObservableObject {
         if !fm.fileExists(atPath: targetDir.path) {
             try? fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
         }
+
+        // Ensure encryption/decryption matches the pair's privacyMode
+        let isPrivate = (pair.privacyMode == .privateVault)
+        Task.detached(priority: .utility) {
+            if isPrivate {
+                VaultCryptoService.shared.encryptAllUnencryptedFilesInPrivateVault()
+            } else {
+                VaultCryptoService.shared.decryptAllFilesInDirectory(targetDir)
+            }
+            await MainActor.run {
+                NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
+            }
+        }
     }
 
     func loadPairs() {
@@ -250,7 +263,11 @@ final class SyncStore: ObservableObject {
             }
 
             let startedAt = Date()
-            let localMap = Self.scanLocalDirectory(rootURL: pair.localFolderURL, ignoreSystemJunk: pair.ignoreSystemJunk)
+            let localMap = Self.scanLocalDirectory(
+                rootURL: pair.localFolderURL,
+                isPrivateVault: pair.privacyMode == .privateVault,
+                ignoreSystemJunk: pair.ignoreSystemJunk
+            )
             let mediaEntries = localMap.values
                 .filter { PhotoLibraryImporter.isSupportedMedia(pathOrName: $0.name) }
                 .sorted { $0.relativePath < $1.relativePath }
@@ -464,7 +481,11 @@ final class SyncStore: ObservableObject {
         }
 
         // Scan Local & Remote trees
-        let localMap = Self.scanLocalDirectory(rootURL: localRoot, ignoreSystemJunk: pair.ignoreSystemJunk)
+        let localMap = Self.scanLocalDirectory(
+            rootURL: localRoot,
+            isPrivateVault: pair.privacyMode == .privateVault,
+            ignoreSystemJunk: pair.ignoreSystemJunk
+        )
         let remoteMap: [String: RemoteItem]
         do {
             if let s = smbSession {
@@ -709,6 +730,10 @@ final class SyncStore: ObservableObject {
                     let finalLocalDate = (localAttrs?[.modificationDate] as? Date) ?? rem.modifiedDate ?? Date()
                     let finalSize = (localAttrs?[.size] as? NSNumber)?.int64Value ?? rem.size
 
+                    if pair.privacyMode == .privateVault {
+                        try VaultCryptoService.shared.encryptFileInPlace(at: destURL, preservingModifiedDate: finalLocalDate)
+                    }
+
                     var importedAssetId: String? = manifest.entries[rem.relativePath]?.photoAssetId
                     var wasOffloaded = false
 
@@ -818,15 +843,27 @@ final class SyncStore: ObservableObject {
                     var uploadedRemoteDate = loc.modifiedDate
                     var uploadedRemoteId = existingRemote?.remoteId
 
+                    var uploadSourceURL = loc.url
+                    var needsCleanupTemp = false
+                    if pair.privacyMode == .privateVault && VaultCryptoService.shared.isEncryptedFile(at: loc.url) {
+                        uploadSourceURL = try VaultCryptoService.shared.decryptToEphemeralTempFile(from: loc.url)
+                        needsCleanupTemp = (uploadSourceURL != loc.url)
+                    }
+                    defer {
+                        if needsCleanupTemp && FileManager.default.fileExists(atPath: uploadSourceURL.path) {
+                            try? FileManager.default.removeItem(at: uploadSourceURL)
+                        }
+                    }
+
                     if let s = smbSession {
                         uploadedRemoteDate = try await s.uploadFile(
-                            from: loc.url,
+                            from: uploadSourceURL,
                             toRelativePath: loc.relativePath,
                             overwritingExisting: existingRemote != nil
                         )
                     } else if let g = driveSession {
                         let res = try await g.uploadFile(
-                            from: loc.url,
+                            from: uploadSourceURL,
                             toRelativePath: loc.relativePath,
                             existingFileId: existingRemote?.remoteId
                         )
@@ -875,15 +912,27 @@ final class SyncStore: ObservableObject {
                     // Upload renamed iPad copy so both sides keep it
                     var conflictRemoteDate = loc.modifiedDate
                     var conflictRemoteId: String? = nil
+                    var conflictUploadURL = conflictURL
+                    var cleanupConflictTemp = false
+                    if pair.privacyMode == .privateVault && VaultCryptoService.shared.isEncryptedFile(at: conflictURL) {
+                        conflictUploadURL = try VaultCryptoService.shared.decryptToEphemeralTempFile(from: conflictURL)
+                        cleanupConflictTemp = (conflictUploadURL != conflictURL)
+                    }
+                    defer {
+                        if cleanupConflictTemp && FileManager.default.fileExists(atPath: conflictUploadURL.path) {
+                            try? FileManager.default.removeItem(at: conflictUploadURL)
+                        }
+                    }
+
                     if let s = smbSession {
                         conflictRemoteDate = try await s.uploadFile(
-                            from: conflictURL,
+                            from: conflictUploadURL,
                             toRelativePath: conflictRel,
                             overwritingExisting: false
                         )
                     } else if let g = driveSession {
                         let res = try await g.uploadFile(
-                            from: conflictURL,
+                            from: conflictUploadURL,
                             toRelativePath: conflictRel,
                             existingFileId: nil
                         )
@@ -921,6 +970,9 @@ final class SyncStore: ObservableObject {
                             )
                         }
                         let finalDate = rem.modifiedDate ?? Date()
+                        if pair.privacyMode == .privateVault {
+                            try VaultCryptoService.shared.encryptFileInPlace(at: destURL, preservingModifiedDate: finalDate)
+                        }
                         manifest.entries[rem.relativePath] = ManifestEntry(
                             relativePath: rem.relativePath,
                             size: rem.size,
@@ -1062,7 +1114,11 @@ final class SyncStore: ObservableObject {
         return "\(withoutExt) (iPad-\(stamp)).\(ext)"
     }
 
-    nonisolated static func scanLocalDirectory(rootURL: URL, ignoreSystemJunk: Bool) -> [String: LocalFileEntry] {
+    nonisolated static func scanLocalDirectory(
+        rootURL: URL,
+        isPrivateVault: Bool = false,
+        ignoreSystemJunk: Bool
+    ) -> [String: LocalFileEntry] {
         var map: [String: LocalFileEntry] = [:]
         let standardizedRoot = rootURL.standardizedFileURL.path
         guard let enumerator = FileManager.default.enumerator(
@@ -1095,11 +1151,15 @@ final class SyncStore: ObservableObject {
             rel = RemoteItem.normalizeRelativePath(rel)
             guard !rel.isEmpty else { continue }
 
+            let logicalSize = isPrivateVault
+                ? VaultCryptoService.shared.logicalPlaintextSize(of: itemURL)
+                : Int64(vals.fileSize ?? 0)
+
             map[rel] = LocalFileEntry(
                 name: name,
                 relativePath: rel,
                 url: itemURL,
-                size: Int64(vals.fileSize ?? 0),
+                size: logicalSize,
                 modifiedDate: vals.contentModificationDate ?? Date()
             )
         }

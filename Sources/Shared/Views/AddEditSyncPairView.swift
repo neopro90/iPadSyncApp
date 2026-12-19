@@ -3,6 +3,7 @@ import SwiftUI
 struct AddEditSyncPairView: View {
     @EnvironmentObject private var syncStore: SyncStore
     @EnvironmentObject private var googleAuth: GoogleOAuthService
+    @EnvironmentObject private var lockManager: PasscodeLockManager
     @Environment(\.presentationMode) private var presentationMode
 
     let existingPair: SyncPair?
@@ -11,13 +12,15 @@ struct AddEditSyncPairView: View {
     @State private var title: String = ""
     @State private var provider: SyncProviderType = .smb
     @State private var localFolderName: String = ""
-    @State private var privacyMode: SyncPrivacyMode = .privateVault
+    @State private var privacyMode: SyncPrivacyMode = .publicFolder
+    @State private var exportPublicToApplePhotos: Bool = false
     @State private var direction: SyncDirectionMode = .twoWay
     @State private var conflictPolicy: ConflictResolutionPolicy = .newestWins
     @State private var propagateDeletes: Bool = true
     @State private var ignoreSystemJunk: Bool = true
     @State private var removeLocalCopyAfterPhotosImport: Bool = false
     @State private var isEnabled: Bool = true
+    @State private var downgradeVerificationPin: String = ""
 
     // SMB fields
     @State private var smbHost: String = ""
@@ -78,26 +81,43 @@ struct AddEditSyncPairView: View {
                 }
 
                 Section(
-                    header: Text("Chế độ Riêng tư & Nơi hiển thị"),
+                    header: Text("Phân loại thư mục đồng bộ (Công khai / Riêng tư)"),
                     footer: Text(
-                        privacyMode == .privateVault
-                        ? "Chế độ Riêng tư: Ảnh & video đồng bộ về sẽ ẨN HOÀN TOÀN khỏi ứng dụng 'Ảnh' và 'Tệp' của iPad — chỉ hiển thị bên trong ứng dụng này sau khi mở khoá Passcode."
-                        : "Chế độ Công khai: Ảnh & video đồng bộ về sẽ được đưa thẳng vào ứng dụng 'Ảnh' mặc định của Apple (tự tạo Album theo tên thư mục con) và hiện trong ứng dụng 'Tệp'."
+                        privacyMode == .publicFolder
+                        ? "1. Công khai: Đồng bộ vào thư mục Công khai và hiển thị tại Tab 'Thư viện Công khai' của ứng dụng."
+                        : "2. Riêng tư: Đồng bộ và MÃ HOÁ AES-256-GCM vào thư mục Riêng tư. Hoàn toàn không hiện ở Tab Công khai hay Ảnh/Tệp của iPad — chỉ mở xem được tại Tab 'Thư viện Riêng tư' bằng Passcode Tầng 3."
                     )
                 ) {
-                    Picker("Mức riêng tư", selection: $privacyMode) {
-                        ForEach(SyncPrivacyMode.allCases) { mode in
-                            Text(mode.shortBadge).tag(mode)
+                    ForEach(SyncPrivacyMode.allCases) { mode in
+                        Button {
+                            privacyMode = mode
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: privacyMode == mode ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundColor(privacyMode == mode ? (mode == .privateVault ? .purple : .blue) : .secondary)
+                                Image(systemName: mode.systemIcon)
+                                    .foregroundColor(mode == .privateVault ? .purple : .blue)
+                                Text(mode.displayName)
+                                    .font(.subheadline.weight(privacyMode == mode ? .semibold : .regular))
+                                    .foregroundColor(.primary)
+                                Spacer()
+                            }
+                            .padding(.vertical, 4)
                         }
                     }
-                    .pickerStyle(SegmentedPickerStyle())
 
-                    TextField("Tên thư mục / Album trên iPad (ví dụ: Album_Rieng)", text: $localFolderName)
+                    TextField("Tên thư mục / Album trên iPad (ví dụ: Gia_Dinh hoặc Rieng_Tu)", text: $localFolderName)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
 
-                    if privacyMode == .applePhotosPublic {
-                        Toggle("Xoá bản trùng trong Tệp sau khi lưu vào Ảnh Apple (tiết kiệm x2 bộ nhớ)", isOn: $removeLocalCopyAfterPhotosImport)
+                    if privacyMode == .publicFolder {
+                        Toggle("Đồng thời chép bản sao vào ứng dụng 'Ảnh' mặc định của Apple", isOn: $exportPublicToApplePhotos)
+                    }
+
+                    if existingPair?.privacyMode == .privateVault && privacyMode == .publicFolder && lockManager.isPrivatePasscodeSet {
+                        SecureField("Nhập Passcode Riêng tư (Tầng 3) để xác nhận chuyển sang Công khai", text: $downgradeVerificationPin)
+                            .keyboardType(.numberPad)
                     }
                 }
 
@@ -323,6 +343,7 @@ struct AddEditSyncPairView: View {
         provider = p.provider
         localFolderName = p.localFolderName
         privacyMode = p.privacyMode
+        exportPublicToApplePhotos = p.exportPublicToApplePhotos
         direction = p.direction
         conflictPolicy = p.conflictPolicy
         propagateDeletes = p.propagateDeletes
@@ -372,6 +393,14 @@ struct AddEditSyncPairView: View {
     }
 
     private func saveConfiguration() {
+        if existingPair?.privacyMode == .privateVault && privacyMode == .publicFolder && lockManager.isPrivatePasscodeSet {
+            guard lockManager.matchesPrivatePasscode(downgradeVerificationPin) else {
+                alertMessage = "Vui lòng nhập đúng Passcode Thư viện Riêng tư (Tầng 3) để chuyển thư mục mã hoá sang Công khai."
+                showAlert = true
+                return
+            }
+        }
+
         if provider == .smb {
             guard currentSMBConfig.normalizedServerURL != nil else {
                 alertMessage = "Vui lòng nhập địa chỉ IP hoặc Hostname của máy chủ SMB."
@@ -407,7 +436,8 @@ struct AddEditSyncPairView: View {
             conflictPolicy: conflictPolicy,
             propagateDeletes: propagateDeletes,
             ignoreSystemJunk: ignoreSystemJunk,
-            removeLocalCopyAfterPhotosImport: privacyMode == .applePhotosPublic ? removeLocalCopyAfterPhotosImport : false,
+            exportPublicToApplePhotos: privacyMode == .publicFolder ? exportPublicToApplePhotos : false,
+            removeLocalCopyAfterPhotosImport: false,
             isEnabled: isEnabled,
             smbConfig: provider == .smb ? currentSMBConfig : nil,
             driveConfig: provider == .googleDrive ? GoogleDriveFolderConfig(folderId: driveFolderId, folderName: driveFolderName) : nil,
