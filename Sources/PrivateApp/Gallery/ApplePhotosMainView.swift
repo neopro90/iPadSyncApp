@@ -32,11 +32,11 @@ struct ApplePhotosMainView: View {
     @State private var columnCount: Int = 5
     @State private var mediaFilter: GalleryMediaFilter = .all
 
-    // Collapsed magnifying glass search state
+    // Collapsed magnifying glass search state (expands inline on header bar)
     @State private var isSearchExpanded: Bool = false
     @State private var publicSearchText: String = ""
     @State private var privateSearchText: String = ""
-    @FocusState private var isSearchFieldFocused: Bool
+    @State private var isSearchFieldFocused: Bool = false
 
     // Subtle magnifying glass color signal states
     @State private var hasPublicCloakedData: Bool = false
@@ -68,52 +68,10 @@ struct ApplePhotosMainView: View {
         NavigationView {
             ZStack {
                 VStack(spacing: 0) {
-                    // Collapsible Search Bar (ONLY appears when user taps the Magnifying Glass icon)
-                    if isSearchExpanded && isCurrentTabUnlocked {
-                        HStack(spacing: 10) {
-                            Image(systemName: "magnifyingglass")
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
+                    // Unified Top Header Bar (inline expandable search box right on header, never drops a bar below)
+                    topHeaderBar
 
-                            TextField("Tìm kiếm...", text: activeSearchBinding)
-                                .font(.subheadline)
-                                .autocapitalization(.none)
-                                .disableAutocorrection(true)
-                                .focused($isSearchFieldFocused)
-                                .submitLabel(.search)
-                                .onSubmit {
-                                    attemptInstantSearchPasswordRestore()
-                                }
-
-                            if !activeSearchBinding.wrappedValue.isEmpty {
-                                Button {
-                                    activeSearchBinding.wrappedValue = ""
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundColor(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            Button("Đóng") {
-                                withAnimation(.easeOut(duration: 0.18)) {
-                                    activeSearchBinding.wrappedValue = ""
-                                    isSearchFieldFocused = false
-                                    isSearchExpanded = false
-                                }
-                            }
-                            .font(.subheadline)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(Color(UIColor.secondarySystemFill))
-                        )
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                    }
+                    Divider()
 
                     // Persistent Dual-Pane Container (zero rebuild flicker when switching Thư viện <-> Riêng tư!)
                     ZStack {
@@ -176,10 +134,64 @@ struct ApplePhotosMainView: View {
                     }
                 }
             }
+            .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                // TOP-LEFT: Settings Gear Button + Quick Sync Button right next to it
-                ToolbarItem(placement: .navigationBarLeading) {
+            .navigationBarHidden(true)
+            .onAppear {
+                refreshCloakedIndicators()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .iPadSyncDidFinishRun)) { _ in
+                refreshCloakedIndicators()
+            }
+            .onChange(of: lockManager.factoryResetGeneration) { _ in
+                showSyncSettingsModal = false
+                isSearchExpanded = false
+                publicSearchText = ""
+                privateSearchText = ""
+                activeVaultTab = .publicTab
+                refreshCloakedIndicators()
+            }
+            .sheet(isPresented: $showSyncSettingsModal) {
+                SyncAndSettingsConsoleView()
+                    .environmentObject(syncStore)
+                    .environmentObject(indexer)
+                    .environmentObject(lockManager)
+                    .environmentObject(StorageQuotaManager.shared)
+                    .environmentObject(GoogleOAuthService.shared)
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    /// Width calculated for ~25-30 visible characters while guaranteeing >= 44pt gap from the "Riêng tư" tab.
+    private func inlineSearchWidth(for totalWidth: CGFloat) -> CGFloat {
+        let switcherHalfWidth: CGFloat = 98 // 196pt center switcher / 2
+        let rightFixedChrome: CGFloat = 14 + 28 + 8 // trailing margin + view mode button + spacing
+        let minSafeGapFromPrivateTab: CGFloat = 44
+        let availableSpace = (totalWidth / 2) - switcherHalfWidth - rightFixedChrome - minSafeGapFromPrivateTab
+        // 240pt total capsule (~196pt text area at 13.5pt font) fits ~28-30 chars; 213pt in Portrait fits ~25-26 chars
+        return min(240, max(168, availableSpace))
+    }
+
+    private func collapseInlineSearch() {
+        isSearchFieldFocused = false
+        withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
+            activeSearchBinding.wrappedValue = ""
+            isSearchExpanded = false
+        }
+    }
+
+    private var topHeaderBar: some View {
+        GeometryReader { geo in
+            ZStack {
+                // TOP-CENTER: Smooth Icon-Free "Thư viện" | "Riêng tư" Segmented Switcher (always anchored dead-center)
+                HeaderVaultSwitcherView(
+                    activeTab: activeVaultTab,
+                    onTapTab: handleHeaderTabPress
+                )
+
+                HStack(spacing: 0) {
+                    // TOP-LEFT: Settings Gear Button + Quick Sync Button right next to it
                     if isCurrentTabUnlocked {
                         HStack(spacing: 16) {
                             Button {
@@ -188,6 +200,7 @@ struct ApplePhotosMainView: View {
                                 Image(systemName: "gearshape")
                                     .font(.body)
                                     .foregroundColor(.primary)
+                                    .frame(width: 28, height: 32)
                             }
 
                             Button {
@@ -196,46 +209,86 @@ struct ApplePhotosMainView: View {
                                 if syncStore.isSyncing {
                                     ProgressView()
                                         .scaleEffect(0.85)
+                                        .frame(width: 28, height: 32)
                                 } else {
                                     Image(systemName: "arrow.triangle.2.circlepath")
                                         .font(.body)
                                         .foregroundColor(.primary)
+                                        .frame(width: 28, height: 32)
                                 }
                             }
                             .disabled(syncStore.isSyncing)
                         }
                     }
-                }
 
-                // TOP-CENTER: Smooth Icon-Free "Thư viện" | "Riêng tư" Segmented Switcher
-                ToolbarItem(placement: .principal) {
-                    HeaderVaultSwitcherView(
-                        activeTab: activeVaultTab,
-                        onTapTab: handleHeaderTabPress
-                    )
-                }
+                    Spacer(minLength: 0)
 
-                // TOP-RIGHT: Magnifying Glass (outside) + View Mode Menu (innermost in the right corner)
-                ToolbarItem(placement: .navigationBarTrailing) {
+                    // TOP-RIGHT: Inline Expandable Search (outside) + View Mode Menu (innermost right corner)
                     if isCurrentTabUnlocked {
-                        HStack(spacing: 16) {
-                            // Magnifying glass (outside): changes color subtly when hidden/cloaked files exist!
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    isSearchExpanded.toggle()
-                                    if isSearchExpanded {
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                                            isSearchFieldFocused = true
-                                        }
-                                    } else {
-                                        activeSearchBinding.wrappedValue = ""
-                                        isSearchFieldFocused = false
+                        HStack(spacing: 8) {
+                            if isSearchExpanded {
+                                HStack(spacing: 6) {
+                                    Button {
+                                        collapseInlineSearch()
+                                    } label: {
+                                        Image(systemName: "magnifyingglass")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundColor(magnifyingGlassColor)
                                     }
+                                    .buttonStyle(.plain)
+
+                                    InlineScrollingSearchField(
+                                        placeholder: "Tìm kiếm...",
+                                        text: activeSearchBinding,
+                                        isFocused: $isSearchFieldFocused,
+                                        onSubmit: {
+                                            attemptInstantSearchPasswordRestore()
+                                        }
+                                    )
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                                    Button {
+                                        if !activeSearchBinding.wrappedValue.isEmpty {
+                                            activeSearchBinding.wrappedValue = ""
+                                            isSearchFieldFocused = true
+                                        } else {
+                                            collapseInlineSearch()
+                                        }
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                            } label: {
-                                Image(systemName: "magnifyingglass")
-                                    .font(.body.weight(isSearchExpanded ? .semibold : .regular))
-                                    .foregroundColor(magnifyingGlassColor)
+                                .padding(.horizontal, 9)
+                                .frame(width: inlineSearchWidth(for: geo.size.width), height: 32)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(
+                                            activeHasCloakedData
+                                                ? Color(red: 0.24, green: 0.62, blue: 0.85).opacity(0.12)
+                                                : Color(UIColor.secondarySystemFill)
+                                        )
+                                )
+                                .transition(
+                                    .asymmetric(
+                                        insertion: .scale(scale: 0.82, anchor: .trailing).combined(with: .opacity),
+                                        removal: .scale(scale: 0.82, anchor: .trailing).combined(with: .opacity)
+                                    )
+                                )
+                            } else {
+                                Button {
+                                    withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
+                                        isSearchExpanded = true
+                                    }
+                                    isSearchFieldFocused = true
+                                } label: {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.body)
+                                        .foregroundColor(magnifyingGlassColor)
+                                        .frame(width: 30, height: 32)
+                                }
                             }
 
                             // View mode menu (tucked innermost into the top-right corner)
@@ -275,44 +328,27 @@ struct ApplePhotosMainView: View {
                                 Image(systemName: "square.grid.2x2")
                                     .font(.body)
                                     .foregroundColor(.primary)
+                                    .frame(width: 28, height: 32)
                             }
                         }
                     }
                 }
+                .padding(.leading, 16)
+                .padding(.trailing, 14)
             }
-            .onAppear {
-                refreshCloakedIndicators()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .iPadSyncDidFinishRun)) { _ in
-                refreshCloakedIndicators()
-            }
-            .onChange(of: lockManager.factoryResetGeneration) { _ in
-                showSyncSettingsModal = false
-                isSearchExpanded = false
-                publicSearchText = ""
-                privateSearchText = ""
-                activeVaultTab = .publicTab
-                refreshCloakedIndicators()
-            }
-            .sheet(isPresented: $showSyncSettingsModal) {
-                SyncAndSettingsConsoleView()
-                    .environmentObject(syncStore)
-                    .environmentObject(indexer)
-                    .environmentObject(lockManager)
-                    .environmentObject(StorageQuotaManager.shared)
-                    .environmentObject(GoogleOAuthService.shared)
-            }
+            .frame(width: geo.size.width, height: 44)
         }
-        .navigationViewStyle(StackNavigationViewStyle())
+        .frame(height: 44)
+        .background(Color(UIColor.systemBackground))
     }
 
     private var magnifyingGlassColor: Color {
-        if isSearchExpanded {
-            return .accentColor
-        }
         if activeHasCloakedData {
             // Subtle muted slate-cyan / soft teal-blue cue when cloaked files exist in the active tab
             return Color(red: 0.24, green: 0.58, blue: 0.78)
+        }
+        if isSearchExpanded {
+            return .accentColor
         }
         return .primary
     }
@@ -442,7 +478,7 @@ struct HeaderVaultSwitcherView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color(UIColor.secondarySystemFill))
         )
-        .frame(width: 210, height: 32)
+        .frame(width: 196, height: 32)
     }
 
     private func segmentButton(title: String, tab: GalleryVaultTab) -> some View {
@@ -974,6 +1010,7 @@ struct AlbumDetailGridView: View {
         }
         .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarHidden(false)
         .fullScreenCover(item: $viewerPayload) { payload in
             FullScreenMediaPagerView(items: payload.items, currentIndex: payload.startIndex)
                 .environmentObject(indexer)
@@ -1007,6 +1044,156 @@ struct AlbumDetailGridView: View {
                     self.toastText = nil
                 }
             }
+        }
+    }
+}
+
+// MARK: - Inline Fixed-Width Horizontally-Scrolling Header Search Field
+
+final class ScrollingInlineSearchTextField: UITextField {
+    override var intrinsicContentSize: CGSize {
+        // Never expand beyond the fixed SwiftUI frame width so internal UIFieldEditor
+        // automatically scrolls leading characters out of view up to the blinking caret.
+        CGSize(width: UIView.noIntrinsicMetric, height: 28)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if isFirstResponder {
+            scrollCaretToVisible()
+        }
+    }
+
+    func scrollCaretToVisible() {
+        guard isFirstResponder, markedTextRange == nil, let selectedRange = selectedTextRange else { return }
+        let caret = caretRect(for: selectedRange.end)
+        guard !caret.isNull, !caret.isInfinite else { return }
+        for sub in subviews {
+            if let scrollView = sub as? UIScrollView {
+                let converted = convert(caret, to: scrollView)
+                let padded = converted.insetBy(dx: -4, dy: 0)
+                scrollView.scrollRectToVisible(padded, animated: false)
+                break
+            }
+        }
+    }
+}
+
+struct InlineScrollingSearchField: UIViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    let onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> ScrollingInlineSearchTextField {
+        let tf = ScrollingInlineSearchTextField(frame: .zero)
+        tf.placeholder = placeholder
+        tf.text = text
+        tf.font = UIFont.systemFont(ofSize: 13.5)
+        tf.textColor = UIColor.label
+        tf.borderStyle = .none
+        tf.backgroundColor = .clear
+        tf.clipsToBounds = true
+        tf.adjustsFontSizeToFitWidth = false
+        tf.autocapitalizationType = .none
+        tf.autocorrectionType = .no
+        tf.spellCheckingType = .no
+        tf.smartQuotesType = .no
+        tf.smartDashesType = .no
+        tf.returnKeyType = .search
+        tf.clearButtonMode = .never
+        tf.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tf.delegate = context.coordinator
+        tf.addTarget(context.coordinator, action: #selector(Coordinator.textDidChange(_:)), for: .editingChanged)
+
+        if isFocused {
+            context.coordinator.requestFocusWhenAttached(tf, retries: 5)
+        }
+        return tf
+    }
+
+    func updateUIView(_ uiView: ScrollingInlineSearchTextField, context: Context) {
+        context.coordinator.parent = self
+
+        if uiView.markedTextRange == nil && uiView.text != text {
+            uiView.text = text
+            if text.isEmpty {
+                for sub in uiView.subviews {
+                    if let scrollView = sub as? UIScrollView {
+                        scrollView.setContentOffset(.zero, animated: false)
+                    }
+                }
+            } else {
+                uiView.scrollCaretToVisible()
+            }
+        }
+
+        if isFocused && !uiView.isFirstResponder {
+            context.coordinator.requestFocusWhenAttached(uiView, retries: 3)
+        } else if !isFocused && uiView.isFirstResponder && !context.coordinator.pendingUserFocus {
+            DispatchQueue.main.async { [weak uiView] in
+                uiView?.resignFirstResponder()
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: InlineScrollingSearchField
+        var pendingUserFocus: Bool = false
+
+        init(_ parent: InlineScrollingSearchField) {
+            self.parent = parent
+        }
+
+        func requestFocusWhenAttached(_ tf: UITextField, retries: Int) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self, weak tf] in
+                guard let self = self, let tf = tf, self.parent.isFocused else { return }
+                if tf.window != nil {
+                    if !tf.isFirstResponder {
+                        tf.becomeFirstResponder()
+                    }
+                } else if retries > 0 {
+                    self.requestFocusWhenAttached(tf, retries: retries - 1)
+                }
+            }
+        }
+
+        @objc func textDidChange(_ sender: ScrollingInlineSearchTextField) {
+            let current = sender.text ?? ""
+            if parent.text != current {
+                parent.text = current
+            }
+            DispatchQueue.main.async { [weak sender] in
+                sender?.scrollCaretToVisible()
+            }
+        }
+
+        func textFieldDidBeginEditing(_ textField: UITextField) {
+            pendingUserFocus = true
+            DispatchQueue.main.async {
+                self.parent.isFocused = true
+                self.pendingUserFocus = false
+            }
+        }
+
+        func textFieldDidEndEditing(_ textField: UITextField) {
+            pendingUserFocus = false
+            if parent.isFocused {
+                DispatchQueue.main.async {
+                    self.parent.isFocused = false
+                }
+            }
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            parent.onSubmit()
+            textField.resignFirstResponder()
+            return true
         }
     }
 }
