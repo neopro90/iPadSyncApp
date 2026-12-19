@@ -1032,19 +1032,18 @@ struct FullScreenMediaPagerView: View {
             }
             .environmentObject(indexer)
         }
-        .confirmationDialog(
-            "Trích xuất khung hình tại \(capturedFramePrompt?.displayTimestamp ?? "00:00")",
-            isPresented: $showFrameCaptureDialog,
-            titleVisibility: .visible
+        .alert(
+            "Trích xuất khung hình (\(capturedFramePrompt?.displayTimestamp ?? "00:00"))",
+            isPresented: $showFrameCaptureDialog
         ) {
-            Button("Lưu ảnh (cùng thư mục gốc của video)") {
+            Button("Lưu ảnh vào thư mục gốc của video") {
                 if let prompt = capturedFramePrompt {
                     extractAndSaveVideoFrame(prompt, alsoExportToApplePhotos: false)
                 }
             }
 
             if let prompt = capturedFramePrompt, !prompt.mediaItem.isPrivateVault {
-                Button("Lưu vào thư mục gốc & chép vào \"Ảnh\" Apple") {
+                Button("Lưu & chép vào \"Ảnh\" Apple") {
                     extractAndSaveVideoFrame(prompt, alsoExportToApplePhotos: true)
                 }
             }
@@ -1052,11 +1051,12 @@ struct FullScreenMediaPagerView: View {
             Button("Huỷ", role: .cancel) {
                 capturedFramePrompt = nil
             }
+        } message: {
+            Text("Ảnh khung hình sẽ được xuất ở độ phân giải gốc 1:1 và lưu ngay cùng thư mục chứa video này.")
         }
-        .confirmationDialog(
-            "Xoá vĩnh viễn tệp này khỏi iPad?",
-            isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
+        .alert(
+            "Xoá tệp này khỏi iPad?",
+            isPresented: $showDeleteConfirm
         ) {
             Button("Xoá tệp", role: .destructive) {
                 if let target = currentItem {
@@ -1071,6 +1071,8 @@ struct FullScreenMediaPagerView: View {
                 }
             }
             Button("Huỷ", role: .cancel) {}
+        } message: {
+            Text("Tệp \"\(currentItem?.name ?? "")\" sẽ bị xoá khỏi bộ nhớ iPad.")
         }
     }
 
@@ -1401,10 +1403,11 @@ struct AppleStyleMediaInfoSheetView: View {
         let ext = item.url.pathExtension.uppercased()
         out.formatBadge = ext.isEmpty ? (item.isVideo ? "VIDEO" : "IMAGE") : ext
 
-        let root = item.isPrivateVault
-            ? VaultStorageConfig.privateVaultFoldersRootURL().standardizedFileURL.path
-            : VaultStorageConfig.publicDocumentsRootURL().standardizedFileURL.path
-        let parentPath = item.url.deletingLastPathComponent().standardizedFileURL.path
+        let root = (item.isPrivateVault
+            ? VaultStorageConfig.privateVaultFoldersRootURL()
+            : VaultStorageConfig.publicDocumentsRootURL())
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        let parentPath = item.url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
         if parentPath.hasPrefix(root) {
             let rel = String(parentPath.dropFirst(root.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
             out.relativeFolderText = rel.isEmpty ? item.albumName : rel

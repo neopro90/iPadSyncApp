@@ -89,10 +89,9 @@ struct SyncPairsView: View {
                 .environmentObject(GoogleOAuthService.shared)
                 .environmentObject(PasscodeLockManager.shared)
         }
-        .confirmationDialog(
-            "Xoá cấu hình đồng bộ \"\(pairPendingDelete?.displayScanTarget ?? "")\"?",
-            isPresented: $showDeleteDialog,
-            titleVisibility: .visible
+        .alert(
+            "Xoá cấu hình \"\(pairPendingDelete?.displayScanTarget ?? "")\"?",
+            isPresented: $showDeleteDialog
         ) {
             Button("Chỉ xoá cấu hình (giữ lại ảnh đã tải)") {
                 if let p = pairPendingDelete {
@@ -100,7 +99,7 @@ struct SyncPairsView: View {
                 }
                 pairPendingDelete = nil
             }
-            Button("Xoá cả cấu hình và toàn bộ ảnh đã tải", role: .destructive) {
+            Button("Xoá cả cấu hình và ảnh đã tải", role: .destructive) {
                 if let p = pairPendingDelete {
                     syncStore.deletePair(p, removeLocalFiles: true)
                 }
@@ -109,6 +108,8 @@ struct SyncPairsView: View {
             Button("Huỷ", role: .cancel) {
                 pairPendingDelete = nil
             }
+        } message: {
+            Text("Bạn muốn giữ lại các tệp đã tải trên iPad hay xoá toàn bộ dữ liệu của thư mục này?")
         }
     }
 

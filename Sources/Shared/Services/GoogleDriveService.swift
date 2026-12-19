@@ -163,9 +163,10 @@ final class GoogleDriveSession: @unchecked Sendable {
                 continue
             } else {
                 let fileSize = Int64(child.size ?? "0") ?? 0
+                let normRel = RemoteItem.normalizeRelativePath(childRel)
                 let item = RemoteItem(
-                    name: safeName,
-                    relativePath: childRel,
+                    name: safeName.precomposedStringWithCanonicalMapping,
+                    relativePath: normRel,
                     isDirectory: false,
                     size: fileSize,
                     modifiedDate: Self.parseDriveDate(child.modifiedTime),
@@ -173,7 +174,16 @@ final class GoogleDriveSession: @unchecked Sendable {
                     md5Checksum: child.md5Checksum,
                     mimeType: child.mimeType
                 )
-                results[childRel] = item
+                if let prev = results[normRel] {
+                    // Deterministic tie-breaker when Google Drive has duplicate same-name files in one folder
+                    let prevDate = prev.modifiedDate ?? .distantPast
+                    let newDate = item.modifiedDate ?? .distantPast
+                    if newDate > prevDate || (newDate == prevDate && (item.remoteId ?? "") < (prev.remoteId ?? "")) {
+                        results[normRel] = item
+                    }
+                } else {
+                    results[normRel] = item
+                }
             }
         }
     }
@@ -216,6 +226,32 @@ final class GoogleDriveSession: @unchecked Sendable {
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "'", with: "\\'")
         let q = "'\(escapedParent)' in parents and name = '\(escapedName)' and mimeType = '\(Self.folderMimeType)' and trashed = false"
+
+        var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files")!
+        comps.queryItems = [
+            URLQueryItem(name: "q", value: q),
+            URLQueryItem(name: "fields", value: "files(id,name)"),
+            URLQueryItem(name: "pageSize", value: "5"),
+            URLQueryItem(name: "supportsAllDrives", value: "true"),
+            URLQueryItem(name: "includeItemsFromAllDrives", value: "true")
+        ]
+
+        var req = URLRequest(url: comps.url!)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        try Self.validateHTTP(response: resp, data: data)
+
+        let decoded = try JSONDecoder().decode(FileListResponse.self, from: data)
+        return decoded.files.first?.id
+    }
+
+    private func findChildFile(name: String, parentId: String) async throws -> String? {
+        let token = try await accessToken()
+        let escapedParent = parentId.replacingOccurrences(of: "'", with: "\\'")
+        let escapedName = name
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+        let q = "'\(escapedParent)' in parents and name = '\(escapedName)' and mimeType != '\(Self.folderMimeType)' and trashed = false"
 
         var comps = URLComponents(string: "https://www.googleapis.com/drive/v3/files")!
         comps.queryItems = [
@@ -315,11 +351,24 @@ final class GoogleDriveSession: @unchecked Sendable {
         let initMethod: String
         var metadataPayload: [String: Any] = ["name": fileName]
 
-        if let existingFileId = existingFileId, !existingFileId.isEmpty {
-            initURL = URL(string: "https://www.googleapis.com/upload/drive/v3/files/\(existingFileId)?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime&supportsAllDrives=true")!
+        var resolvedExistingId = existingFileId
+        var resolvedParentId: String? = nil
+        if resolvedExistingId == nil || resolvedExistingId?.isEmpty == true {
+            let parentFolderId = try await ensureRemoteFolderId(for: parentRel)
+            resolvedParentId = parentFolderId
+            resolvedExistingId = try? await findChildFile(name: fileName, parentId: parentFolderId)
+        }
+
+        if let targetId = resolvedExistingId, !targetId.isEmpty {
+            initURL = URL(string: "https://www.googleapis.com/upload/drive/v3/files/\(targetId)?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime&supportsAllDrives=true")!
             initMethod = "PATCH"
         } else {
-            let parentFolderId = try await ensureRemoteFolderId(for: parentRel)
+            let parentFolderId: String
+            if let pid = resolvedParentId {
+                parentFolderId = pid
+            } else {
+                parentFolderId = try await ensureRemoteFolderId(for: parentRel)
+            }
             metadataPayload["parents"] = [parentFolderId]
             initURL = URL(string: "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime&supportsAllDrives=true")!
             initMethod = "POST"

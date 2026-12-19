@@ -701,10 +701,9 @@ struct SingleVaultGalleryPaneView: View {
             FullScreenMediaPagerView(items: payload.items, currentIndex: payload.startIndex)
                 .environmentObject(indexer)
         }
-        .confirmationDialog(
-            "Xoá \(selectedKeys.count) mục đã chọn khỏi iPad?",
-            isPresented: $showBatchDeleteConfirm,
-            titleVisibility: .visible
+        .alert(
+            "Xoá \(selectedKeys.count) mục đã chọn?",
+            isPresented: $showBatchDeleteConfirm
         ) {
             Button("Xoá \(selectedKeys.count) mục", role: .destructive) {
                 let targets = paneAllItems.filter { selectedKeys.contains($0.storageKey) }
@@ -713,6 +712,8 @@ struct SingleVaultGalleryPaneView: View {
                 isSelectionMode = false
             }
             Button("Huỷ", role: .cancel) {}
+        } message: {
+            Text("Các ảnh/video đã chọn sẽ bị xoá khỏi thư viện trên iPad này.")
         }
     }
 
@@ -830,36 +831,45 @@ struct MultiSelectBottomActionBar: View {
                 .font(.subheadline.weight(.medium))
                 .disabled(totalAvailableCount == 0)
 
-                Spacer()
-
                 Button {
                     onExportToApplePhotos()
                 } label: {
-                    Label("Chuyển đến \"Ảnh\"", systemImage: "photo.on.rectangle.angled")
+                    Label("Chuyển đến \"Ảnh\"", systemImage: "square.and.arrow.up")
                         .font(.subheadline.weight(.medium))
                 }
                 .disabled(selectedCount == 0)
+
+                Spacer()
+
+                Text(selectedCount == 0 ? "Chọn mục" : "Đã chọn \(selectedCount) mục")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.primary)
 
                 Spacer()
 
                 Button(role: .destructive) {
                     onDeleteSelected()
                 } label: {
-                    Label("Xoá (\(selectedCount))", systemImage: "trash")
-                        .font(.subheadline.weight(.medium))
+                    Image(systemName: "trash")
+                        .font(.title3)
+                        .foregroundColor(selectedCount == 0 ? .secondary : .red)
+                        .frame(width: 36, height: 32)
                 }
                 .disabled(selectedCount == 0)
 
                 Button {
                     onCancelSelection()
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .foregroundColor(.secondary)
+                    Text("Xong")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color(UIColor.secondarySystemFill))
+                        .clipShape(Capsule())
                 }
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, 12)
+            .padding(.vertical, 10)
             .background(.ultraThinMaterial)
         }
     }
@@ -1025,10 +1035,9 @@ struct AlbumDetailGridView: View {
             FullScreenMediaPagerView(items: payload.items, currentIndex: payload.startIndex)
                 .environmentObject(indexer)
         }
-        .confirmationDialog(
+        .alert(
             "Xoá \(selectedKeys.count) mục đã chọn?",
-            isPresented: $showDeleteConfirm,
-            titleVisibility: .visible
+            isPresented: $showDeleteConfirm
         ) {
             Button("Xoá \(selectedKeys.count) mục", role: .destructive) {
                 let targets = liveItems.filter { selectedKeys.contains($0.storageKey) }
@@ -1037,6 +1046,8 @@ struct AlbumDetailGridView: View {
                 isSelectionMode = false
             }
             Button("Huỷ", role: .cancel) {}
+        } message: {
+            Text("Các ảnh/video đã chọn trong album này sẽ bị xoá khỏi iPad.")
         }
     }
 

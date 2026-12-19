@@ -37,11 +37,16 @@ struct RemoteItem: Identifiable, Equatable, Hashable, Sendable {
     }
 
     static func normalizeRelativePath(_ raw: String) -> String {
-        let unified = raw.replacingOccurrences(of: "\\", with: "/")
+        let nfc = raw.precomposedStringWithCanonicalMapping
+        let unified = nfc.replacingOccurrences(of: "\\", with: "/")
         let parts = unified
             .split(separator: "/", omittingEmptySubsequences: true)
-            .map(String.init)
+            .map { String($0).precomposedStringWithCanonicalMapping }
         return parts.joined(separator: "/")
+    }
+
+    static func canonicalLookupKey(_ relativePath: String) -> String {
+        normalizeRelativePath(relativePath).lowercased()
     }
 
     static func isSystemJunkFile(name: String) -> Bool {

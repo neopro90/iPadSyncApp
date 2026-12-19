@@ -340,9 +340,11 @@ final class MediaGalleryIndexer: ObservableObject {
 
     nonisolated private static func scanMediaRoot(rootURL: URL, isPrivate: Bool) -> [VaultMediaItem] {
         var list: [VaultMediaItem] = []
-        let stdRoot = rootURL.standardizedFileURL.path
+        let resolvedRootURL = rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let stdRoot = resolvedRootURL.path
+        let fallbackRoot = rootURL.standardizedFileURL.path
         guard let enumerator = FileManager.default.enumerator(
-            at: rootURL,
+            at: resolvedRootURL,
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else {
@@ -360,9 +362,16 @@ final class MediaGalleryIndexer: ObservableObject {
                 continue
             }
 
-            let fullPath = fileURL.standardizedFileURL.path
-            guard fullPath.hasPrefix(stdRoot) else { continue }
-            let rel = RemoteItem.normalizeRelativePath(String(fullPath.dropFirst(stdRoot.count)))
+            let resolvedFull = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let rawRelative: String
+            if resolvedFull.hasPrefix(stdRoot) {
+                rawRelative = String(resolvedFull.dropFirst(stdRoot.count))
+            } else {
+                let rawFull = fileURL.standardizedFileURL.path
+                guard rawFull.hasPrefix(fallbackRoot) else { continue }
+                rawRelative = String(rawFull.dropFirst(fallbackRoot.count))
+            }
+            let rel = RemoteItem.normalizeRelativePath(rawRelative)
             let parts = rel.split(separator: "/").map(String.init)
             let folderParts = parts.dropLast()
             let albumTitle = folderParts.last ?? (isPrivate ? "Kho Riêng Tư" : "Thư viện Chung")

@@ -170,14 +170,15 @@ final class SMBConnectedSession: @unchecked Sendable {
                     into: &results
                 )
             } else if entry.isRegularFile || !entry.isSymbolicLink {
+                let normRel = RemoteItem.normalizeRelativePath(childRel)
                 let item = RemoteItem(
-                    name: name,
-                    relativePath: childRel,
+                    name: name.precomposedStringWithCanonicalMapping,
+                    relativePath: normRel,
                     isDirectory: false,
                     size: entry.fileSize ?? 0,
                     modifiedDate: entry.contentModificationDate
                 )
-                results[childRel] = item
+                results[normRel] = item
             }
         }
     }

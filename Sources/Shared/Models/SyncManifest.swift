@@ -6,6 +6,9 @@ struct ManifestEntry: Codable, Equatable, Sendable {
     var localModified: Date
     var remoteModified: Date
     var remoteId: String?
+    var md5Checksum: String?
+    var sha256Hash: String?
+    var skippedAsDuplicate: Bool?
     var photoAssetId: String?
     var offloadedToPhotos: Bool?
 
@@ -15,14 +18,20 @@ struct ManifestEntry: Codable, Equatable, Sendable {
         localModified: Date,
         remoteModified: Date,
         remoteId: String? = nil,
+        md5Checksum: String? = nil,
+        sha256Hash: String? = nil,
+        skippedAsDuplicate: Bool? = nil,
         photoAssetId: String? = nil,
         offloadedToPhotos: Bool? = nil
     ) {
-        self.relativePath = relativePath
+        self.relativePath = RemoteItem.normalizeRelativePath(relativePath)
         self.size = size
         self.localModified = localModified
         self.remoteModified = remoteModified
         self.remoteId = remoteId
+        self.md5Checksum = md5Checksum
+        self.sha256Hash = sha256Hash
+        self.skippedAsDuplicate = skippedAsDuplicate
         self.photoAssetId = photoAssetId
         self.offloadedToPhotos = offloadedToPhotos
     }

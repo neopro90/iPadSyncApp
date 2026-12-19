@@ -43,10 +43,83 @@ struct PhotoQuickEditorView: View {
     // Gesture tracking baselines
     @State private var dragBaseRect: CGRect? = nil
 
+    @State private var hasEdits: Bool = false
+
+    private var isModifiedFromOriginal: Bool {
+        hasEdits ||
+        abs(cropRect.minX) > 0.002 ||
+        abs(cropRect.minY) > 0.002 ||
+        abs(cropRect.width - 1.0) > 0.002 ||
+        abs(cropRect.height - 1.0) > 0.002
+    }
+
     var body: some View {
-        NavigationView {
-            ZStack {
-                Color.black.ignoresSafeArea()
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                // Apple Photos-style Dark Studio Header Bar (no UINavigationBar popover clipping!)
+                HStack(spacing: 14) {
+                    Button {
+                        presentationMode.wrappedValue.dismiss()
+                    } label: {
+                        Text("Huỷ")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Color(white: 0.2))
+                            .clipShape(Capsule())
+                    }
+
+                    Spacer()
+
+                    if isModifiedFromOriginal {
+                        Button {
+                            workingImage = originalImage
+                            selectedPreset = .free
+                            cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+                            hasEdits = false
+                        } label: {
+                            Text("ĐẶT LẠI")
+                                .font(.caption.weight(.bold))
+                                .foregroundColor(.yellow)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                        }
+                    } else {
+                        Text("Chỉnh sửa")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white.opacity(0.85))
+                    }
+
+                    Spacer()
+
+                    Button {
+                        showSaveOptions = true
+                    } label: {
+                        if isSaving {
+                            ProgressView()
+                                .tint(.black)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(Color.yellow)
+                                .clipShape(Capsule())
+                        } else {
+                            Text("Xong")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(workingImage == nil ? Color.gray : Color.yellow)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    .disabled(workingImage == nil || isSaving)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(Color(white: 0.07))
 
                 if let img = workingImage {
                     VStack(spacing: 0) {
@@ -90,18 +163,22 @@ struct PhotoQuickEditorView: View {
                         // Bottom Rotate & Flip Controls
                         HStack(spacing: 26) {
                             editorToolButton(title: "Xoay trái", icon: "rotate.left") {
+                                hasEdits = true
                                 transformWorkingImage { Self.rotate90($0, clockwise: false) }
                             }
 
                             editorToolButton(title: "Xoay phải", icon: "rotate.right") {
+                                hasEdits = true
                                 transformWorkingImage { Self.rotate90($0, clockwise: true) }
                             }
 
                             editorToolButton(title: "Lật ngang", icon: "arrow.left.and.right.righttriangle.left.righttriangle.right") {
+                                hasEdits = true
                                 transformWorkingImage { Self.flip($0, horizontal: true) }
                             }
 
                             editorToolButton(title: "Lật dọc", icon: "arrow.up.and.down.righttriangle.up.righttriangle.down") {
+                                hasEdits = true
                                 transformWorkingImage { Self.flip($0, horizontal: false) }
                             }
 
@@ -109,6 +186,7 @@ struct PhotoQuickEditorView: View {
                                 workingImage = originalImage
                                 selectedPreset = .free
                                 cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+                                hasEdits = false
                             }
                         }
                         .padding(.vertical, 14)
@@ -116,50 +194,32 @@ struct PhotoQuickEditorView: View {
                         .background(Color(white: 0.11))
                     }
                 } else if let err = errorMessage {
+                    Spacer()
                     Text(err)
                         .foregroundColor(.red)
                         .padding()
+                    Spacer()
                 } else {
+                    Spacer()
                     ProgressView()
                         .tint(.white)
+                    Spacer()
                 }
-            }
-            .navigationTitle("Chỉnh sửa ảnh")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Huỷ") {
-                        presentationMode.wrappedValue.dismiss()
-                    }
-                    .foregroundColor(.white)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        showSaveOptions = true
-                    } label: {
-                        if isSaving {
-                            ProgressView().tint(.yellow)
-                        } else {
-                            Text("Xong")
-                                .fontWeight(.bold)
-                                .foregroundColor(.yellow)
-                        }
-                    }
-                    .disabled(workingImage == nil || isSaving)
-                }
-            }
-            .onAppear(perform: loadSourceImage)
-            .confirmationDialog("Lưu ảnh đã chỉnh sửa", isPresented: $showSaveOptions, titleVisibility: .visible) {
-                Button("Lưu đè lên ảnh hiện tại") {
-                    commitSave(asNewCopy: false)
-                }
-                Button("Lưu thành bản sao mới") {
-                    commitSave(asNewCopy: true)
-                }
-                Button("Huỷ", role: .cancel) {}
             }
         }
-        .navigationViewStyle(StackNavigationViewStyle())
+        .statusBar(hidden: true)
+        .onAppear(perform: loadSourceImage)
+        .alert("Lưu ảnh đã chỉnh sửa", isPresented: $showSaveOptions) {
+            Button("Lưu đè lên ảnh hiện tại") {
+                commitSave(asNewCopy: false)
+            }
+            Button("Lưu thành bản sao mới") {
+                commitSave(asNewCopy: true)
+            }
+            Button("Huỷ", role: .cancel) {}
+        } message: {
+            Text("Chọn lưu thay thế trực tiếp lên ảnh hiện tại hoặc tạo một bản sao mới trong cùng thư mục.")
+        }
     }
 
     private func editorToolButton(title: String, icon: String, action: @escaping () -> Void) -> some View {
