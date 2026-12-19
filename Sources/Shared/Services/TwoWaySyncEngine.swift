@@ -14,6 +14,14 @@ struct LocalFileEntry: Sendable {
     let modifiedDate: Date
 }
 
+struct TabSyncRuntimeState: Equatable, Sendable {
+    var isSyncing: Bool = false
+    var activePairId: UUID? = nil
+    var statusMessage: String = "Sẵn sàng đồng bộ"
+    var completedSteps: Int = 0
+    var totalSteps: Int = 0
+}
+
 @MainActor
 final class SyncStore: ObservableObject {
     static let shared = SyncStore()
@@ -23,12 +31,8 @@ final class SyncStore: ObservableObject {
     @Published var syncPairs: [SyncPair] = []
     @Published var syncLogs: [SyncRunRecord] = []
 
-    @Published private(set) var isSyncing: Bool = false
-    @Published private(set) var activePairId: UUID? = nil
-    @Published private(set) var activePrivacyMode: SyncPrivacyMode? = nil
-    @Published private(set) var statusMessage: String = "Sẵn sàng đồng bộ"
-    @Published private(set) var completedSteps: Int = 0
-    @Published private(set) var totalSteps: Int = 0
+    @Published private(set) var publicSyncState = TabSyncRuntimeState()
+    @Published private(set) var privateSyncState = TabSyncRuntimeState()
 
     @Published var autoSyncOnLaunch: Bool {
         didSet {
@@ -36,7 +40,8 @@ final class SyncStore: ObservableObject {
         }
     }
 
-    private var activeTask: Task<Void, Never>? = nil
+    private var publicActiveTask: Task<Void, Never>? = nil
+    private var privateActiveTask: Task<Void, Never>? = nil
 
     private init() {
         self.autoSyncOnLaunch = UserDefaults.standard.bool(forKey: Self.autoSyncKey)
@@ -46,9 +51,31 @@ final class SyncStore: ObservableObject {
         loadLogs()
     }
 
-    var progressFraction: Double {
-        guard totalSteps > 0 else { return 0 }
-        return min(1.0, Double(completedSteps) / Double(totalSteps))
+    func syncState(for mode: SyncPrivacyMode) -> TabSyncRuntimeState {
+        mode == .privateVault ? privateSyncState : publicSyncState
+    }
+
+    func isSyncing(for mode: SyncPrivacyMode) -> Bool {
+        syncState(for: mode).isSyncing
+    }
+
+    private func mutateSyncState(for mode: SyncPrivacyMode, _ body: (inout TabSyncRuntimeState) -> Void) {
+        switch mode {
+        case .publicFolder:
+            body(&publicSyncState)
+        case .privateVault:
+            body(&privateSyncState)
+        }
+        UIApplication.shared.isIdleTimerDisabled = (publicSyncState.isSyncing || privateSyncState.isSyncing)
+    }
+
+    private func setActiveTask(_ task: Task<Void, Never>?, for mode: SyncPrivacyMode) {
+        switch mode {
+        case .publicFolder:
+            publicActiveTask = task
+        case .privateVault:
+            privateActiveTask = task
+        }
     }
 
     // MARK: - Persistence
@@ -270,9 +297,7 @@ final class SyncStore: ObservableObject {
     }
 
     func cloakAndHideLibrary(for mode: SyncPrivacyMode) {
-        if isSyncing {
-            activeTask?.cancel()
-        }
+        cancelActiveSync(for: mode)
 
         let matchingPairs = syncPairs.filter { $0.privacyMode == mode }
         let matchingIds = Set(matchingPairs.map(\.id))
@@ -318,9 +343,7 @@ final class SyncStore: ObservableObject {
 
     /// Emergency panic wipe: Instantly destroys all local files of the target library AND removes all matching sync paths/credentials from Settings without confirmation.
     func emergencyPanicWipe(for mode: SyncPrivacyMode) {
-        if isSyncing {
-            activeTask?.cancel()
-        }
+        cancelActiveSync(for: mode)
 
         let matchingPairs = syncPairs.filter { $0.privacyMode == mode }
         let matchingIds = Set(matchingPairs.map(\.id))
@@ -372,15 +395,16 @@ final class SyncStore: ObservableObject {
     }
 
     func resetAllDataToFactoryInstall() {
-        if isSyncing {
-            activeTask?.cancel()
-        }
+        publicActiveTask?.cancel()
+        privateActiveTask?.cancel()
+        publicActiveTask = nil
+        privateActiveTask = nil
         syncPairs.removeAll()
         syncLogs.removeAll()
         autoSyncOnLaunch = false
-        statusMessage = "Sẵn sàng đồng bộ"
-        completedSteps = 0
-        totalSteps = 0
+        publicSyncState = TabSyncRuntimeState()
+        privateSyncState = TabSyncRuntimeState()
+        UIApplication.shared.isIdleTimerDisabled = false
 
         let fm = FileManager.default
         // Wipe Public Documents
@@ -411,52 +435,59 @@ final class SyncStore: ObservableObject {
         _ = try? VaultStorageConfig.appSupportMetadataDirectoryURL()
     }
 
-    // MARK: - Sync Execution
+    // MARK: - Independent Parallel Sync Execution Per Tab
 
-    func cancelActiveSync() {
-        activeTask?.cancel()
-        statusMessage = "Đang huỷ đồng bộ..."
+    func cancelActiveSync(for mode: SyncPrivacyMode) {
+        switch mode {
+        case .publicFolder:
+            publicActiveTask?.cancel()
+        case .privateVault:
+            privateActiveTask?.cancel()
+        }
+        mutateSyncState(for: mode) { $0.statusMessage = "Đang huỷ đồng bộ..." }
     }
 
     func syncAllEnabled() {
-        guard !isSyncing else { return }
-        let targets = syncPairs.filter(\.isEnabled)
-        guard !targets.isEmpty else { return }
-        runSyncQueue(pairs: targets)
+        syncEnabled(for: .publicFolder)
+        syncEnabled(for: .privateVault)
     }
 
     func syncEnabled(for mode: SyncPrivacyMode) {
-        guard !isSyncing else { return }
+        guard !isSyncing(for: mode) else { return }
         let targets = syncPairs.filter { $0.isEnabled && $0.privacyMode == mode }
         guard !targets.isEmpty else { return }
-        runSyncQueue(pairs: targets)
+        runSyncQueue(pairs: targets, mode: mode)
     }
 
     func syncSingle(_ pair: SyncPair) {
-        guard !isSyncing else { return }
-        runSyncQueue(pairs: [pair])
+        let mode = pair.privacyMode
+        guard !isSyncing(for: mode) else { return }
+        runSyncQueue(pairs: [pair], mode: mode)
     }
 
     #if !PRIVATE_VAULT_APP
     func importExistingLocalFilesToPhotos(_ pair: SyncPair) {
-        guard !isSyncing else { return }
-        isSyncing = true
-        UIApplication.shared.isIdleTimerDisabled = true
+        let mode = pair.privacyMode
+        guard !isSyncing(for: mode) else { return }
+        mutateSyncState(for: mode) {
+            $0.isSyncing = true
+            $0.activePairId = pair.id
+            $0.completedSteps = 0
+            $0.totalSteps = 0
+            $0.statusMessage = "Đang kiểm tra quyền truy cập ứng dụng Ảnh..."
+        }
 
-        activeTask = Task {
+        let task = Task {
             defer {
-                UIApplication.shared.isIdleTimerDisabled = false
-                self.isSyncing = false
-                self.activePairId = nil
-                self.activePrivacyMode = nil
-                self.activeTask = nil
+                self.mutateSyncState(for: mode) {
+                    $0.isSyncing = false
+                    $0.activePairId = nil
+                }
+                self.setActiveTask(nil, for: mode)
                 StorageQuotaManager.shared.refresh()
                 NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
             }
 
-            self.activePairId = pair.id
-            self.activePrivacyMode = pair.privacyMode
-            self.statusMessage = "Đang kiểm tra quyền truy cập ứng dụng Ảnh..."
             let auth = await PhotoLibraryImporter.ensureReadWriteAccess()
             guard auth == .authorized || auth == .limited else {
                 let errMsg = PhotoImportError.permissionDenied.localizedDescription
@@ -505,8 +536,10 @@ final class SyncStore: ObservableObject {
                 return !PhotoLibraryImporter.assetExists(localIdentifier: existingAssetId)
             }
 
-            self.totalSteps = pending.count
-            self.completedSteps = 0
+            self.mutateSyncState(for: mode) {
+                $0.totalSteps = pending.count
+                $0.completedSteps = 0
+            }
 
             var importedCount = 0
             var errorCount = 0
@@ -514,7 +547,9 @@ final class SyncStore: ObservableObject {
 
             for item in pending {
                 if Task.isCancelled { break }
-                self.statusMessage = "Đang lưu vào Ảnh: \(item.name)"
+                self.mutateSyncState(for: mode) {
+                    $0.statusMessage = "Đang lưu vào Ảnh: \(item.name)"
+                }
                 let albumName = PhotoLibraryImporter.albumTitle(for: item.relativePath, fallbackPairTitle: pair.title)
                 do {
                     let assetId = try await PhotoLibraryImporter.shared.importMedia(at: item.url, albumTitle: albumName)
@@ -549,7 +584,7 @@ final class SyncStore: ObservableObject {
                         )
                     )
                 }
-                self.completedSteps += 1
+                self.mutateSyncState(for: mode) { $0.completedSteps += 1 }
             }
 
             manifest.updatedAt = Date()
@@ -585,34 +620,39 @@ final class SyncStore: ObservableObject {
                 self.syncPairs[idx].lastSyncSummary = rec.summaryMessage
                 self.savePairs()
             }
-            self.statusMessage = summary
+            self.mutateSyncState(for: mode) { $0.statusMessage = summary }
         }
+        setActiveTask(task, for: mode)
     }
     #endif
 
-    private func runSyncQueue(pairs: [SyncPair]) {
-        isSyncing = true
-        UIApplication.shared.isIdleTimerDisabled = true
+    private func runSyncQueue(pairs: [SyncPair], mode: SyncPrivacyMode) {
+        mutateSyncState(for: mode) {
+            $0.isSyncing = true
+            $0.completedSteps = 0
+            $0.totalSteps = 0
+        }
         let reserveBytes = StorageQuotaManager.shared.minimumFreeReserveBytes
 
-        activeTask = Task {
+        let task = Task {
             defer {
-                UIApplication.shared.isIdleTimerDisabled = false
-                self.isSyncing = false
-                self.activePairId = nil
-                self.activePrivacyMode = nil
-                self.activeTask = nil
+                self.mutateSyncState(for: mode) {
+                    $0.isSyncing = false
+                    $0.activePairId = nil
+                }
+                self.setActiveTask(nil, for: mode)
                 StorageQuotaManager.shared.refresh()
                 NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
             }
 
             for pair in pairs {
                 if Task.isCancelled { break }
-                self.activePairId = pair.id
-                self.activePrivacyMode = pair.privacyMode
-                self.completedSteps = 0
-                self.totalSteps = 0
-                self.statusMessage = "Đang quét \(pair.displayScanTarget)..."
+                self.mutateSyncState(for: mode) {
+                    $0.activePairId = pair.id
+                    $0.completedSteps = 0
+                    $0.totalSteps = 0
+                    $0.statusMessage = "Đang quét \(pair.displayScanTarget)..."
+                }
 
                 let record = await executeSync(for: pair, reserveBytes: reserveBytes)
                 self.syncLogs.insert(record, at: 0)
@@ -627,10 +667,13 @@ final class SyncStore: ObservableObject {
                     self.syncPairs[idx].lastSyncSummary = record.summaryMessage
                     self.savePairs()
                 }
+                NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
             }
 
-            self.statusMessage = Task.isCancelled ? "Đã huỷ đồng bộ" : "Hoàn tất đồng bộ"
+            let doneText = Task.isCancelled ? "Đã huỷ đồng bộ" : "Hoàn tất đồng bộ"
+            self.mutateSyncState(for: mode) { $0.statusMessage = doneText }
         }
+        setActiveTask(task, for: mode)
     }
 
     // MARK: - Core Two-Way Sync Algorithm
@@ -981,8 +1024,11 @@ final class SyncStore: ObservableObject {
             }
         }
 
-        self.totalSteps = plan.count
-        self.completedSteps = 0
+        let runMode = pair.privacyMode
+        self.mutateSyncState(for: runMode) {
+            $0.totalSteps = plan.count
+            $0.completedSteps = 0
+        }
 
         if plan.isEmpty {
             manifest.updatedAt = Date()
@@ -1041,11 +1087,11 @@ final class SyncStore: ObservableObject {
                             detail: "Bỏ qua tải về để giữ dung lượng trống an toàn trên iPad (\(StorageQuotaManager.formatBytes(reserveBytes)))."
                         )
                     )
-                    self.completedSteps += 1
+                    self.mutateSyncState(for: runMode) { $0.completedSteps += 1 }
                     continue
                 }
 
-                self.statusMessage = "Đang tải về: \(rem.name)"
+                self.mutateSyncState(for: runMode) { $0.statusMessage = "Đang tải về: \(rem.name)" }
                 do {
                     if let s = smbSession {
                         try await s.downloadFile(
@@ -1110,7 +1156,7 @@ final class SyncStore: ObservableObject {
                                         sha256Hash: dlSha,
                                         skippedAsDuplicate: true
                                     )
-                                    self.completedSteps += 1
+                                    self.mutateSyncState(for: runMode) { $0.completedSteps += 1 }
                                     opsSinceManifestSave += 1
                                     if opsSinceManifestSave >= 5 {
                                         manifest.updatedAt = Date()
@@ -1204,7 +1250,7 @@ final class SyncStore: ObservableObject {
 
             case .importExistingToPhotos(let loc, let rem):
                 #if !PRIVATE_VAULT_APP
-                self.statusMessage = "Đang đưa vào Ảnh: \(loc.name)"
+                self.mutateSyncState(for: runMode) { $0.statusMessage = "Đang đưa vào Ảnh: \(loc.name)" }
                 let albumName = PhotoLibraryImporter.albumTitle(for: loc.relativePath, fallbackPairTitle: pair.title)
                 do {
                     let assetId = try await PhotoLibraryImporter.shared.importMedia(at: loc.url, albumTitle: albumName)
@@ -1244,7 +1290,7 @@ final class SyncStore: ObservableObject {
                 #endif
 
             case .upload(let loc, let existingRemote):
-                self.statusMessage = "Đang đẩy lên: \(loc.name)"
+                self.mutateSyncState(for: runMode) { $0.statusMessage = "Đang đẩy lên: \(loc.name)" }
                 do {
                     var uploadedRemoteDate = loc.modifiedDate
                     var uploadedRemoteId = existingRemote?.remoteId
@@ -1305,7 +1351,7 @@ final class SyncStore: ObservableObject {
                 }
 
             case .conflictKeepBoth(let loc, let rem):
-                self.statusMessage = "Xử lý xung đột: \(loc.name)"
+                self.mutateSyncState(for: runMode) { $0.statusMessage = "Xử lý xung đột: \(loc.name)" }
                 do {
                     let conflictRel = Self.makeConflictRelativePath(for: loc.relativePath)
                     let conflictURL = Self.localURL(root: localRoot, relativePath: conflictRel)
@@ -1410,7 +1456,7 @@ final class SyncStore: ObservableObject {
                 }
 
             case .deleteLocal(let loc):
-                self.statusMessage = "Xoá tệp cục bộ: \(loc.name)"
+                self.mutateSyncState(for: runMode) { $0.statusMessage = "Xoá tệp cục bộ: \(loc.name)" }
                 do {
                     if FileManager.default.fileExists(atPath: loc.url.path) {
                         try FileManager.default.removeItem(at: loc.url)
@@ -1430,7 +1476,7 @@ final class SyncStore: ObservableObject {
                 }
 
             case .deleteRemote(let rem):
-                self.statusMessage = "Xoá trên nguồn: \(rem.name)"
+                self.mutateSyncState(for: runMode) { $0.statusMessage = "Xoá trên nguồn: \(rem.name)" }
                 do {
                     if let s = smbSession {
                         try await s.deleteRemoteFile(relativePath: rem.relativePath)
@@ -1452,7 +1498,7 @@ final class SyncStore: ObservableObject {
                 }
             }
 
-            self.completedSteps += 1
+            self.mutateSyncState(for: runMode) { $0.completedSteps += 1 }
             opsSinceManifestSave += 1
             if opsSinceManifestSave >= 5 {
                 manifest.updatedAt = Date()

@@ -225,7 +225,7 @@ struct ApplePhotosMainView: View {
                             Button {
                                 triggerQuickSync()
                             } label: {
-                                if syncStore.isSyncing && syncStore.activePrivacyMode == activeTabPrivacyMode {
+                                if syncStore.isSyncing(for: activeTabPrivacyMode) {
                                     ProgressView()
                                         .scaleEffect(0.85)
                                         .frame(width: 28, height: 32)
@@ -236,7 +236,7 @@ struct ApplePhotosMainView: View {
                                         .frame(width: 28, height: 32)
                                 }
                             }
-                            .disabled(syncStore.isSyncing)
+                            .disabled(syncStore.isSyncing(for: activeTabPrivacyMode))
                         }
                     }
 
@@ -384,8 +384,8 @@ struct ApplePhotosMainView: View {
     }
 
     private func triggerQuickSync() {
-        guard !syncStore.isSyncing else { return }
         let mode = activeTabPrivacyMode
+        guard !syncStore.isSyncing(for: mode) else { return }
         let tabPairs = syncStore.syncPairs.filter { $0.privacyMode == mode }
         let enabledTabPairs = tabPairs.filter(\.isEnabled)
         if enabledTabPairs.isEmpty {
@@ -580,23 +580,24 @@ struct SingleVaultGalleryPaneView: View {
     }
 
     var body: some View {
-        ZStack {
+        let paneState = syncStore.syncState(for: panePrivacyMode)
+        return ZStack {
             VStack(spacing: 0) {
-                if syncStore.isSyncing && syncStore.activePrivacyMode == panePrivacyMode {
+                if paneState.isSyncing {
                     HStack(spacing: 8) {
                         ProgressView()
                             .scaleEffect(0.8)
-                        Text(syncStore.statusMessage)
+                        Text(paneState.statusMessage)
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
                         Spacer()
-                        if syncStore.totalSteps > 0 {
-                            Text("\(syncStore.completedSteps)/\(syncStore.totalSteps)")
+                        if paneState.totalSteps > 0 {
+                            Text("\(paneState.completedSteps)/\(paneState.totalSteps)")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundColor(.secondary)
                         }
                         Button("Dừng") {
-                            syncStore.cancelActiveSync()
+                            syncStore.cancelActiveSync(for: panePrivacyMode)
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundColor(.red)

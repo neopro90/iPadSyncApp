@@ -101,7 +101,7 @@ struct SyncAndSettingsConsoleView: View {
                                         Image(systemName: "arrow.triangle.2.circlepath")
                                             .font(.body)
                                     }
-                                    .disabled(syncStore.isSyncing || scopedEnabledPairs.isEmpty)
+                                    .disabled(syncStore.isSyncing(for: scopeMode) || scopedEnabledPairs.isEmpty)
                                 } else if selectedSection == .logs && !scopedLogs.isEmpty {
                                     Button(role: .destructive) {
                                         syncStore.clearLogs(for: scopeMode)
@@ -118,7 +118,7 @@ struct SyncAndSettingsConsoleView: View {
                                     Image(systemName: "plus")
                                         .font(.body.weight(.semibold))
                                 }
-                                .disabled(syncStore.isSyncing)
+                                .disabled(syncStore.isSyncing(for: scopeMode))
                             }
                         }
                     }
@@ -334,7 +334,7 @@ struct UnifiedSettingsView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(isPrivateScope ? .purple : .accentColor)
                     }
-                    .disabled(syncStore.isSyncing)
+                    .disabled(syncStore.isSyncing(for: scopeMode))
                 }
             }
 

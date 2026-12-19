@@ -20,8 +20,12 @@ struct SyncPairsView: View {
         syncStore.syncPairs.filter { $0.privacyMode == scopeMode }
     }
 
+    private var scopeSyncState: TabSyncRuntimeState {
+        syncStore.syncState(for: scopeMode)
+    }
+
     private var shouldShowActiveSyncProgress: Bool {
-        syncStore.isSyncing && syncStore.activePrivacyMode == scopeMode
+        scopeSyncState.isSyncing
     }
 
     private func triggerAddPair() {
@@ -65,7 +69,7 @@ struct SyncPairsView: View {
                     }
                     .padding(.vertical, 4)
                 }
-                .disabled(syncStore.isSyncing)
+                .disabled(scopeSyncState.isSyncing)
 
                 if visiblePairs.isEmpty {
                     VStack(alignment: .center, spacing: 10) {
@@ -162,19 +166,19 @@ struct SyncPairsView: View {
                 HStack {
                     ProgressView()
                         .padding(.trailing, 4)
-                    Text(syncStore.statusMessage)
+                    Text(scopeSyncState.statusMessage)
                         .font(.subheadline.weight(.medium))
                         .lineLimit(1)
                     Spacer()
                     Button("Huỷ", role: .destructive) {
-                        syncStore.cancelActiveSync()
+                        syncStore.cancelActiveSync(for: scopeMode)
                     }
                     .buttonStyle(.bordered)
                 }
 
-                if syncStore.totalSteps > 0 {
-                    ProgressView(value: Double(syncStore.completedSteps), total: Double(syncStore.totalSteps))
-                    Text("Đã xử lý \(syncStore.completedSteps) / \(syncStore.totalSteps) tác vụ")
+                if scopeSyncState.totalSteps > 0 {
+                    ProgressView(value: Double(scopeSyncState.completedSteps), total: Double(scopeSyncState.totalSteps))
+                    Text("Đã xử lý \(scopeSyncState.completedSteps) / \(scopeSyncState.totalSteps) tác vụ")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -239,7 +243,7 @@ struct SyncPairsView: View {
 
                 Spacer()
 
-                if syncStore.activePairId == pair.id {
+                if scopeSyncState.activePairId == pair.id {
                     ProgressView()
                 } else {
                     Button {
@@ -249,7 +253,7 @@ struct SyncPairsView: View {
                             .font(.footnote.weight(.semibold))
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(syncStore.isSyncing)
+                    .disabled(scopeSyncState.isSyncing)
                 }
             }
 
@@ -273,7 +277,7 @@ struct SyncPairsView: View {
                         .font(.caption)
                 }
                 .buttonStyle(.borderless)
-                .disabled(syncStore.isSyncing)
+                .disabled(scopeSyncState.isSyncing)
 
                 if pair.privacyMode == .publicFolder && pair.exportPublicToApplePhotos {
                     Button {
@@ -283,7 +287,7 @@ struct SyncPairsView: View {
                             .font(.caption)
                     }
                     .buttonStyle(.borderless)
-                    .disabled(syncStore.isSyncing)
+                    .disabled(scopeSyncState.isSyncing)
                 }
 
                 Spacer()
@@ -292,11 +296,13 @@ struct SyncPairsView: View {
                     pairPendingDelete = pair
                     showDeleteDialog = true
                 } label: {
-                    Label("Xoá", systemImage: "trash")
-                        .font(.caption)
+                    Image(systemName: "trash")
+                        .font(.subheadline)
+                        .foregroundColor(.red)
+                        .frame(width: 30, height: 26)
                 }
                 .buttonStyle(.borderless)
-                .disabled(syncStore.isSyncing)
+                .disabled(scopeSyncState.isSyncing)
             }
             .padding(.top, 2)
         }
