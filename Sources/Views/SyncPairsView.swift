@@ -236,6 +236,15 @@ struct SyncPairsView: View {
                 .buttonStyle(.borderless)
                 .disabled(syncStore.isSyncing)
 
+                Button {
+                    syncStore.importExistingLocalFilesToPhotos(pair)
+                } label: {
+                    Label("Đưa vào Ảnh", systemImage: "photo.on.rectangle.angled")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .disabled(syncStore.isSyncing)
+
                 Spacer()
 
                 Button(role: .destructive) {

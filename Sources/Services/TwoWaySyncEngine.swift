@@ -174,6 +174,148 @@ final class SyncStore: ObservableObject {
         runSyncQueue(pairs: [pair])
     }
 
+    func importExistingLocalFilesToPhotos(_ pair: SyncPair) {
+        guard !isSyncing else { return }
+        isSyncing = true
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        activeTask = Task {
+            defer {
+                UIApplication.shared.isIdleTimerDisabled = false
+                self.isSyncing = false
+                self.activePairId = nil
+                self.activeTask = nil
+                StorageQuotaManager.shared.refresh()
+            }
+
+            self.activePairId = pair.id
+            self.statusMessage = "Đang kiểm tra quyền truy cập ứng dụng Ảnh..."
+            let auth = await PhotoLibraryImporter.ensureReadWriteAccess()
+            guard auth == .authorized || auth == .limited else {
+                let errMsg = PhotoImportError.permissionDenied.localizedDescription
+                let rec = SyncRunRecord(
+                    id: UUID(),
+                    pairId: pair.id,
+                    pairTitle: pair.title,
+                    provider: pair.provider,
+                    startedAt: Date(),
+                    finishedAt: Date(),
+                    downloadedCount: 0,
+                    uploadedCount: 0,
+                    deletedCount: 0,
+                    errorCount: 1,
+                    bytesDownloaded: 0,
+                    bytesUploaded: 0,
+                    succeeded: false,
+                    summaryMessage: errMsg,
+                    events: [SyncFileEvent(relativePath: pair.title, action: .error, detail: errMsg)]
+                )
+                self.syncLogs.insert(rec, at: 0)
+                self.saveLogs()
+                if let idx = self.syncPairs.firstIndex(where: { $0.id == pair.id }) {
+                    self.syncPairs[idx].lastSyncDate = rec.finishedAt
+                    self.syncPairs[idx].lastSyncSucceeded = false
+                    self.syncPairs[idx].lastSyncSummary = errMsg
+                    self.savePairs()
+                }
+                return
+            }
+
+            let startedAt = Date()
+            let localMap = Self.scanLocalDirectory(rootURL: pair.localFolderURL, ignoreSystemJunk: pair.ignoreSystemJunk)
+            let mediaEntries = localMap.values
+                .filter { PhotoLibraryImporter.isSupportedMedia(pathOrName: $0.name) }
+                .sorted { $0.relativePath < $1.relativePath }
+
+            var manifest = SyncManifest.load(for: pair.id)
+            let pending = mediaEntries.filter { entry in
+                let existingAssetId = manifest.entries[entry.relativePath]?.photoAssetId
+                return !PhotoLibraryImporter.assetExists(localIdentifier: existingAssetId)
+            }
+
+            self.totalSteps = pending.count
+            self.completedSteps = 0
+
+            var importedCount = 0
+            var errorCount = 0
+            var events: [SyncFileEvent] = []
+
+            for item in pending {
+                if Task.isCancelled { break }
+                self.statusMessage = "Đang lưu vào Ảnh: \(item.name)"
+                let albumName = PhotoLibraryImporter.albumTitle(for: item.relativePath, fallbackPairTitle: pair.title)
+                do {
+                    let assetId = try await PhotoLibraryImporter.shared.importMedia(at: item.url, albumTitle: albumName)
+                    var entry = manifest.entries[item.relativePath] ?? ManifestEntry(
+                        relativePath: item.relativePath,
+                        size: item.size,
+                        localModified: item.modifiedDate,
+                        remoteModified: item.modifiedDate
+                    )
+                    entry.photoAssetId = assetId
+                    if pair.removeLocalCopyAfterPhotosImport {
+                        try? FileManager.default.removeItem(at: item.url)
+                        entry.offloadedToPhotos = true
+                    }
+                    manifest.entries[item.relativePath] = entry
+                    importedCount += 1
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: item.relativePath,
+                            action: .importedToPhotos,
+                            bytesTransferred: item.size,
+                            detail: "Album: \(albumName)"
+                        )
+                    )
+                } catch {
+                    errorCount += 1
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: item.relativePath,
+                            action: .error,
+                            detail: error.localizedDescription
+                        )
+                    )
+                }
+                self.completedSteps += 1
+            }
+
+            manifest.updatedAt = Date()
+            try? manifest.save()
+
+            let summary = pending.isEmpty
+                ? "Tất cả \(mediaEntries.count) ảnh/video đều đã có trong ứng dụng Ảnh."
+                : "Đã lưu \(importedCount) ảnh/video vào ứng dụng Ảnh" + (errorCount > 0 ? " • Lỗi \(errorCount)" : "")
+
+            let rec = SyncRunRecord(
+                id: UUID(),
+                pairId: pair.id,
+                pairTitle: pair.title,
+                provider: pair.provider,
+                startedAt: startedAt,
+                finishedAt: Date(),
+                downloadedCount: importedCount,
+                uploadedCount: 0,
+                deletedCount: 0,
+                errorCount: errorCount,
+                bytesDownloaded: 0,
+                bytesUploaded: 0,
+                succeeded: errorCount == 0,
+                summaryMessage: summary,
+                events: events
+            )
+            self.syncLogs.insert(rec, at: 0)
+            self.saveLogs()
+            if let idx = self.syncPairs.firstIndex(where: { $0.id == pair.id }) {
+                self.syncPairs[idx].lastSyncDate = rec.finishedAt
+                self.syncPairs[idx].lastSyncSucceeded = rec.succeeded
+                self.syncPairs[idx].lastSyncSummary = rec.summaryMessage
+                self.savePairs()
+            }
+            self.statusMessage = summary
+        }
+    }
+
     private func runSyncQueue(pairs: [SyncPair]) {
         isSyncing = true
         UIApplication.shared.isIdleTimerDisabled = true
@@ -219,6 +361,7 @@ final class SyncStore: ObservableObject {
     private enum PlannedOperation {
         case download(RemoteItem)
         case upload(LocalFileEntry, existingRemote: RemoteItem?)
+        case importExistingToPhotos(LocalFileEntry, RemoteItem)
         case conflictKeepBoth(LocalFileEntry, RemoteItem)
         case deleteLocal(LocalFileEntry)
         case deleteRemote(RemoteItem)
@@ -233,6 +376,7 @@ final class SyncStore: ObservableObject {
         var events: [SyncFileEvent] = []
         var downloadedCount = 0
         var uploadedCount = 0
+        var photosImportedCount = 0
         var deletedCount = 0
         var errorCount = 0
         var bytesDownloaded: Int64 = 0
@@ -339,13 +483,21 @@ final class SyncStore: ObservableObject {
             case (.some(let loc), .some(let rem)):
                 let remDate = rem.modifiedDate ?? loc.modifiedDate
                 if loc.size == rem.size && Self.isSameModifiedTime(loc.modifiedDate, remDate) {
+                    let prevAssetId = base?.photoAssetId
                     manifest.entries[relPath] = ManifestEntry(
                         relativePath: relPath,
                         size: loc.size,
                         localModified: loc.modifiedDate,
                         remoteModified: remDate,
-                        remoteId: rem.remoteId
+                        remoteId: rem.remoteId,
+                        photoAssetId: prevAssetId,
+                        offloadedToPhotos: false
                     )
+                    if pair.autoSaveToPhotosApp,
+                       PhotoLibraryImporter.isSupportedMedia(pathOrName: loc.name),
+                       !PhotoLibraryImporter.assetExists(localIdentifier: prevAssetId) {
+                        plan.append(.importExistingToPhotos(loc, rem))
+                    }
                     continue
                 }
 
@@ -402,12 +554,20 @@ final class SyncStore: ObservableObject {
                     }
                 case .twoWay:
                     if let base = base {
-                        // Existed at last sync, now deleted on iPad
-                        let remoteAlsoUpdated = (rem.size != base.size) || !Self.isSameModifiedTime(remDate, base.remoteModified)
-                        if pair.propagateDeletes && !remoteAlsoUpdated {
-                            plan.append(.deleteRemote(rem))
+                        if base.offloadedToPhotos == true && pair.removeLocalCopyAfterPhotosImport {
+                            // File was intentionally offloaded to Apple Photos to save disk space
+                            let remoteAlsoUpdated = (rem.size != base.size) || !Self.isSameModifiedTime(remDate, base.remoteModified)
+                            if remoteAlsoUpdated {
+                                plan.append(.download(rem))
+                            }
                         } else {
-                            plan.append(.download(rem))
+                            // Existed at last sync, now deleted on iPad
+                            let remoteAlsoUpdated = (rem.size != base.size) || !Self.isSameModifiedTime(remDate, base.remoteModified)
+                            if pair.propagateDeletes && !remoteAlsoUpdated {
+                                plan.append(.deleteRemote(rem))
+                            } else {
+                                plan.append(.download(rem))
+                            }
                         }
                     } else {
                         // Newly added on remote
@@ -517,12 +677,45 @@ final class SyncStore: ObservableObject {
                     let finalLocalDate = (localAttrs?[.modificationDate] as? Date) ?? rem.modifiedDate ?? Date()
                     let finalSize = (localAttrs?[.size] as? NSNumber)?.int64Value ?? rem.size
 
+                    var importedAssetId: String? = manifest.entries[rem.relativePath]?.photoAssetId
+                    var wasOffloaded = false
+
+                    if pair.autoSaveToPhotosApp && PhotoLibraryImporter.isSupportedMedia(pathOrName: destURL.lastPathComponent) {
+                        let albumName = PhotoLibraryImporter.albumTitle(for: rem.relativePath, fallbackPairTitle: pair.title)
+                        do {
+                            let newAssetId = try await PhotoLibraryImporter.shared.importMedia(at: destURL, albumTitle: albumName)
+                            importedAssetId = newAssetId
+                            photosImportedCount += 1
+                            if pair.removeLocalCopyAfterPhotosImport {
+                                try? FileManager.default.removeItem(at: destURL)
+                                wasOffloaded = true
+                            }
+                            events.append(
+                                SyncFileEvent(
+                                    relativePath: rem.relativePath,
+                                    action: .importedToPhotos,
+                                    detail: "Đã thêm vào Album '\(albumName)'"
+                                )
+                            )
+                        } catch {
+                            events.append(
+                                SyncFileEvent(
+                                    relativePath: rem.relativePath,
+                                    action: .error,
+                                    detail: "Tải xong nhưng chưa lưu được vào Ảnh: \(error.localizedDescription)"
+                                )
+                            )
+                        }
+                    }
+
                     manifest.entries[rem.relativePath] = ManifestEntry(
                         relativePath: rem.relativePath,
                         size: finalSize,
                         localModified: finalLocalDate,
                         remoteModified: rem.modifiedDate ?? finalLocalDate,
-                        remoteId: rem.remoteId
+                        remoteId: rem.remoteId,
+                        photoAssetId: importedAssetId,
+                        offloadedToPhotos: wasOffloaded
                     )
                     downloadedCount += 1
                     bytesDownloaded += finalSize
@@ -540,6 +733,45 @@ final class SyncStore: ObservableObject {
                             relativePath: rem.relativePath,
                             action: .error,
                             detail: "Lỗi tải về: \(error.localizedDescription)"
+                        )
+                    )
+                }
+
+            case .importExistingToPhotos(let loc, let rem):
+                self.statusMessage = "Đang đưa vào Ảnh: \(loc.name)"
+                let albumName = PhotoLibraryImporter.albumTitle(for: loc.relativePath, fallbackPairTitle: pair.title)
+                do {
+                    let assetId = try await PhotoLibraryImporter.shared.importMedia(at: loc.url, albumTitle: albumName)
+                    photosImportedCount += 1
+                    var wasOffloaded = false
+                    if pair.removeLocalCopyAfterPhotosImport {
+                        try? FileManager.default.removeItem(at: loc.url)
+                        wasOffloaded = true
+                    }
+                    manifest.entries[loc.relativePath] = ManifestEntry(
+                        relativePath: loc.relativePath,
+                        size: loc.size,
+                        localModified: loc.modifiedDate,
+                        remoteModified: rem.modifiedDate ?? loc.modifiedDate,
+                        remoteId: rem.remoteId,
+                        photoAssetId: assetId,
+                        offloadedToPhotos: wasOffloaded
+                    )
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: loc.relativePath,
+                            action: .importedToPhotos,
+                            bytesTransferred: loc.size,
+                            detail: "Album: \(albumName)"
+                        )
+                    )
+                } catch {
+                    errorCount += 1
+                    events.append(
+                        SyncFileEvent(
+                            relativePath: loc.relativePath,
+                            action: .error,
+                            detail: error.localizedDescription
                         )
                     )
                 }
@@ -741,6 +973,7 @@ final class SyncStore: ObservableObject {
         let succeeded = (errorCount == 0) && !Task.isCancelled
         var summaryParts: [String] = []
         if downloadedCount > 0 { summaryParts.append("Tải về \(downloadedCount)") }
+        if photosImportedCount > 0 { summaryParts.append("Đưa vào Ảnh \(photosImportedCount)") }
         if uploadedCount > 0 { summaryParts.append("Đẩy lên \(uploadedCount)") }
         if deletedCount > 0 { summaryParts.append("Xoá \(deletedCount)") }
         if quotaStopped { summaryParts.append("Chạm ngưỡng bảo vệ bộ nhớ trống") }

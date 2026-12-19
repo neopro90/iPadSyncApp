@@ -15,6 +15,8 @@ struct AddEditSyncPairView: View {
     @State private var conflictPolicy: ConflictResolutionPolicy = .newestWins
     @State private var propagateDeletes: Bool = true
     @State private var ignoreSystemJunk: Bool = true
+    @State private var autoSaveToPhotosApp: Bool = true
+    @State private var removeLocalCopyAfterPhotosImport: Bool = false
     @State private var isEnabled: Bool = true
 
     // SMB fields
@@ -82,6 +84,17 @@ struct AddEditSyncPairView: View {
                     TextField("Tên thư mục cục bộ (ví dụ: SMB_Work)", text: $localFolderName)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
+                }
+
+                Section(
+                    header: Text("Ứng dụng Ảnh (Photos) trên iPad"),
+                    footer: Text("Khi bật, mọi tệp ảnh (JPG, PNG, HEIC, WebP...) và video (MP4, MOV) đồng bộ xuống sẽ tự động xuất hiện trong ứng dụng Ảnh mặc định của iPad và tự chia vào Album mang tên thư mục con.")
+                ) {
+                    Toggle("Tự động đưa ảnh & video vào ứng dụng Ảnh", isOn: $autoSaveToPhotosApp)
+
+                    if autoSaveToPhotosApp {
+                        Toggle("Xoá bản trùng trong Tệp sau khi lưu vào Ảnh (tiết kiệm x2 bộ nhớ)", isOn: $removeLocalCopyAfterPhotosImport)
+                    }
                 }
 
                 Section(header: Text("Cơ chế đồng bộ")) {
@@ -309,6 +322,8 @@ struct AddEditSyncPairView: View {
         conflictPolicy = p.conflictPolicy
         propagateDeletes = p.propagateDeletes
         ignoreSystemJunk = p.ignoreSystemJunk
+        autoSaveToPhotosApp = p.autoSaveToPhotosApp
+        removeLocalCopyAfterPhotosImport = p.removeLocalCopyAfterPhotosImport
         isEnabled = p.isEnabled
 
         if let smb = p.smbConfig {
@@ -387,6 +402,8 @@ struct AddEditSyncPairView: View {
             conflictPolicy: conflictPolicy,
             propagateDeletes: propagateDeletes,
             ignoreSystemJunk: ignoreSystemJunk,
+            autoSaveToPhotosApp: autoSaveToPhotosApp,
+            removeLocalCopyAfterPhotosImport: autoSaveToPhotosApp ? removeLocalCopyAfterPhotosImport : false,
             isEnabled: isEnabled,
             smbConfig: provider == .smb ? currentSMBConfig : nil,
             driveConfig: provider == .googleDrive ? GoogleDriveFolderConfig(folderId: driveFolderId, folderName: driveFolderName) : nil,

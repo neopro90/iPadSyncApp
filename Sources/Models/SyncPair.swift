@@ -143,12 +143,20 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
     var conflictPolicy: ConflictResolutionPolicy
     var propagateDeletes: Bool
     var ignoreSystemJunk: Bool
+    var autoSaveToPhotosApp: Bool
+    var removeLocalCopyAfterPhotosImport: Bool
     var isEnabled: Bool
     var smbConfig: SMBConnectionConfig?
     var driveConfig: GoogleDriveFolderConfig?
     var lastSyncDate: Date?
     var lastSyncSummary: String?
     var lastSyncSucceeded: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, provider, localFolderName, direction, conflictPolicy
+        case propagateDeletes, ignoreSystemJunk, autoSaveToPhotosApp, removeLocalCopyAfterPhotosImport
+        case isEnabled, smbConfig, driveConfig, lastSyncDate, lastSyncSummary, lastSyncSucceeded
+    }
 
     init(
         id: UUID = UUID(),
@@ -159,6 +167,8 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         conflictPolicy: ConflictResolutionPolicy = .newestWins,
         propagateDeletes: Bool = true,
         ignoreSystemJunk: Bool = true,
+        autoSaveToPhotosApp: Bool = true,
+        removeLocalCopyAfterPhotosImport: Bool = false,
         isEnabled: Bool = true,
         smbConfig: SMBConnectionConfig? = nil,
         driveConfig: GoogleDriveFolderConfig? = nil,
@@ -174,12 +184,34 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         self.conflictPolicy = conflictPolicy
         self.propagateDeletes = propagateDeletes
         self.ignoreSystemJunk = ignoreSystemJunk
+        self.autoSaveToPhotosApp = autoSaveToPhotosApp
+        self.removeLocalCopyAfterPhotosImport = removeLocalCopyAfterPhotosImport
         self.isEnabled = isEnabled
         self.smbConfig = smbConfig
         self.driveConfig = driveConfig
         self.lastSyncDate = lastSyncDate
         self.lastSyncSummary = lastSyncSummary
         self.lastSyncSucceeded = lastSyncSucceeded
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        provider = try c.decode(SyncProviderType.self, forKey: .provider)
+        localFolderName = SyncPair.sanitizeFolderName(try c.decode(String.self, forKey: .localFolderName))
+        direction = try c.decodeIfPresent(SyncDirectionMode.self, forKey: .direction) ?? .twoWay
+        conflictPolicy = try c.decodeIfPresent(ConflictResolutionPolicy.self, forKey: .conflictPolicy) ?? .newestWins
+        propagateDeletes = try c.decodeIfPresent(Bool.self, forKey: .propagateDeletes) ?? true
+        ignoreSystemJunk = try c.decodeIfPresent(Bool.self, forKey: .ignoreSystemJunk) ?? true
+        autoSaveToPhotosApp = try c.decodeIfPresent(Bool.self, forKey: .autoSaveToPhotosApp) ?? true
+        removeLocalCopyAfterPhotosImport = try c.decodeIfPresent(Bool.self, forKey: .removeLocalCopyAfterPhotosImport) ?? false
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        smbConfig = try c.decodeIfPresent(SMBConnectionConfig.self, forKey: .smbConfig)
+        driveConfig = try c.decodeIfPresent(GoogleDriveFolderConfig.self, forKey: .driveConfig)
+        lastSyncDate = try c.decodeIfPresent(Date.self, forKey: .lastSyncDate)
+        lastSyncSummary = try c.decodeIfPresent(String.self, forKey: .lastSyncSummary)
+        lastSyncSucceeded = try c.decodeIfPresent(Bool.self, forKey: .lastSyncSucceeded)
     }
 
     var remoteDescription: String {

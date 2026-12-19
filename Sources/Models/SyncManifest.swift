@@ -6,6 +6,26 @@ struct ManifestEntry: Codable, Equatable, Sendable {
     var localModified: Date
     var remoteModified: Date
     var remoteId: String?
+    var photoAssetId: String?
+    var offloadedToPhotos: Bool?
+
+    init(
+        relativePath: String,
+        size: Int64,
+        localModified: Date,
+        remoteModified: Date,
+        remoteId: String? = nil,
+        photoAssetId: String? = nil,
+        offloadedToPhotos: Bool? = nil
+    ) {
+        self.relativePath = relativePath
+        self.size = size
+        self.localModified = localModified
+        self.remoteModified = remoteModified
+        self.remoteId = remoteId
+        self.photoAssetId = photoAssetId
+        self.offloadedToPhotos = offloadedToPhotos
+    }
 }
 
 struct SyncManifest: Codable, Sendable {
