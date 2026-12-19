@@ -22,7 +22,6 @@ struct SyncAndSettingsConsoleView: View {
     /// Strict per-tab isolation: `.publicFolder` when opened from Tab "Thư viện", `.privateVault` when opened from Tab "Riêng tư".
     let scopeMode: SyncPrivacyMode
 
-    @State private var isAuthenticatedForScope: Bool = false
     @State private var selectedSection: SettingsConsoleSection = .syncSources
     @State private var showAddPairSheet: Bool = false
 
@@ -30,14 +29,24 @@ struct SyncAndSettingsConsoleView: View {
         scopeMode == .privateVault ? .privateLibrary : .appEntry
     }
 
+    /// True whenever the user has already unlocked the active tab's corresponding Passcode tier:
+    /// - Tab "Thư viện" (`.publicFolder`): App Passcode is set and app is unlocked (`!lockManager.isLocked`)
+    /// - Tab "Riêng tư" (`.privateVault`): Private Passcode is set and private library is unlocked (`lockManager.isPrivateLibraryUnlocked`)
+    private var isScopeAlreadyUnlocked: Bool {
+        switch scopeMode {
+        case .publicFolder:
+            return lockManager.isPasscodeSet && !lockManager.isLocked
+        case .privateVault:
+            return lockManager.isPrivatePasscodeSet && lockManager.isPrivateLibraryUnlocked
+        }
+    }
+
     var body: some View {
         Group {
-            if !isAuthenticatedForScope {
+            if !isScopeAlreadyUnlocked {
                 SettingsPasscodeVerificationGateView(
                     requiredTier: requiredPasscodeTier,
-                    onAuthenticated: {
-                        isAuthenticatedForScope = true
-                    },
+                    onAuthenticated: {},
                     onCancel: {
                         presentationMode.wrappedValue.dismiss()
                     }
@@ -262,21 +271,19 @@ struct SettingsPasscodeVerificationGateView: View {
     }
 
     private func verifyCompletePin(_ candidate: String) {
-        let matched: Bool
+        let unlocked: Bool
         switch requiredTier {
         case .appEntry:
-            matched = lockManager.matchesAppPasscode(candidate)
+            unlocked = lockManager.verifyAndUnlockApp(pin: candidate)
         case .privateLibrary:
-            matched = lockManager.matchesPrivatePasscode(candidate)
+            unlocked = lockManager.verifyAndUnlockPrivateLibrary(pin: candidate)
         }
 
-        if matched {
-            lockManager.markSuccessfulVerification()
+        if unlocked {
             onAuthenticated()
         } else {
             enteredPin = ""
-            let wiped = lockManager.recordFailedAttemptAndCheckWipe()
-            if wiped {
+            if !lockManager.isPasscodeSet {
                 onCancel()
                 return
             }
