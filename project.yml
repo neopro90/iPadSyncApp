@@ -18,7 +18,7 @@ targets:
     deploymentTarget: "15.0"
     sources:
       - path: Sources
-      - path: Resources
+      - path: Resources/PublicAssets.xcassets
     dependencies:
       - package: AMSMB2
         product: AMSMB2
@@ -27,11 +27,11 @@ targets:
       base:
         PRODUCT_NAME: iPadSync
         PRODUCT_BUNDLE_IDENTIFIER: com.r3p.ipadsync
-        MARKETING_VERSION: "1.1.0"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "2.0.0"
+        CURRENT_PROJECT_VERSION: "4"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
-        INFOPLIST_FILE: Sources/App/Info.plist
+        INFOPLIST_FILE: Sources/PublicApp/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor

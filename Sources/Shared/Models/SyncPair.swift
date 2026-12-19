@@ -30,6 +30,40 @@ enum SyncProviderType: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum SyncPrivacyMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case privateVault = "private_vault"
+    case applePhotosPublic = "apple_photos_public"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .privateVault:
+            return "Riêng tư (Ẩn khỏi 'Ảnh' & 'Tệp' Apple — chỉ xem trong app có Passcode)"
+        case .applePhotosPublic:
+            return "Công khai (Đưa thẳng ảnh/video vào ứng dụng 'Ảnh' của Apple)"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .privateVault:
+            return "Riêng tư (Khoá PIN)"
+        case .applePhotosPublic:
+            return "Công khai (Vào Ảnh Apple)"
+        }
+    }
+
+    var systemIcon: String {
+        switch self {
+        case .privateVault:
+            return "lock.shield.fill"
+        case .applePhotosPublic:
+            return "photo.on.rectangle.angled"
+        }
+    }
+}
+
 enum SyncDirectionMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case twoWay = "two_way"
     case downloadOnly = "download_only"
@@ -129,8 +163,10 @@ struct GoogleDriveFolderConfig: Codable, Equatable, Sendable {
     var folderName: String
 
     init(folderId: String = "root", folderName: String = "My Drive") {
-        self.folderId = folderId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "root" : folderId.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.folderName = folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "My Drive" : folderName
+        let trimmedId = folderId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.folderId = trimmedId.isEmpty ? "root" : trimmedId
+        self.folderName = trimmedName.isEmpty ? "My Drive" : trimmedName
     }
 }
 
@@ -139,11 +175,11 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
     var title: String
     var provider: SyncProviderType
     var localFolderName: String
+    var privacyMode: SyncPrivacyMode
     var direction: SyncDirectionMode
     var conflictPolicy: ConflictResolutionPolicy
     var propagateDeletes: Bool
     var ignoreSystemJunk: Bool
-    var autoSaveToPhotosApp: Bool
     var removeLocalCopyAfterPhotosImport: Bool
     var isEnabled: Bool
     var smbConfig: SMBConnectionConfig?
@@ -152,8 +188,12 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
     var lastSyncSummary: String?
     var lastSyncSucceeded: Bool?
 
+    var autoSaveToPhotosApp: Bool {
+        privacyMode == .applePhotosPublic
+    }
+
     enum CodingKeys: String, CodingKey {
-        case id, title, provider, localFolderName, direction, conflictPolicy
+        case id, title, provider, localFolderName, privacyMode, direction, conflictPolicy
         case propagateDeletes, ignoreSystemJunk, autoSaveToPhotosApp, removeLocalCopyAfterPhotosImport
         case isEnabled, smbConfig, driveConfig, lastSyncDate, lastSyncSummary, lastSyncSucceeded
     }
@@ -163,11 +203,11 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         title: String,
         provider: SyncProviderType,
         localFolderName: String,
+        privacyMode: SyncPrivacyMode = .privateVault,
         direction: SyncDirectionMode = .twoWay,
         conflictPolicy: ConflictResolutionPolicy = .newestWins,
         propagateDeletes: Bool = true,
         ignoreSystemJunk: Bool = true,
-        autoSaveToPhotosApp: Bool = true,
         removeLocalCopyAfterPhotosImport: Bool = false,
         isEnabled: Bool = true,
         smbConfig: SMBConnectionConfig? = nil,
@@ -180,11 +220,11 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         self.title = title
         self.provider = provider
         self.localFolderName = SyncPair.sanitizeFolderName(localFolderName)
+        self.privacyMode = privacyMode
         self.direction = direction
         self.conflictPolicy = conflictPolicy
         self.propagateDeletes = propagateDeletes
         self.ignoreSystemJunk = ignoreSystemJunk
-        self.autoSaveToPhotosApp = autoSaveToPhotosApp
         self.removeLocalCopyAfterPhotosImport = removeLocalCopyAfterPhotosImport
         self.isEnabled = isEnabled
         self.smbConfig = smbConfig
@@ -200,11 +240,16 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         title = try c.decode(String.self, forKey: .title)
         provider = try c.decode(SyncProviderType.self, forKey: .provider)
         localFolderName = SyncPair.sanitizeFolderName(try c.decode(String.self, forKey: .localFolderName))
+        if let decodedPrivacy = try c.decodeIfPresent(SyncPrivacyMode.self, forKey: .privacyMode) {
+            privacyMode = decodedPrivacy
+        } else {
+            let legacyPhotos = try c.decodeIfPresent(Bool.self, forKey: .autoSaveToPhotosApp) ?? false
+            privacyMode = legacyPhotos ? .applePhotosPublic : .privateVault
+        }
         direction = try c.decodeIfPresent(SyncDirectionMode.self, forKey: .direction) ?? .twoWay
         conflictPolicy = try c.decodeIfPresent(ConflictResolutionPolicy.self, forKey: .conflictPolicy) ?? .newestWins
         propagateDeletes = try c.decodeIfPresent(Bool.self, forKey: .propagateDeletes) ?? true
         ignoreSystemJunk = try c.decodeIfPresent(Bool.self, forKey: .ignoreSystemJunk) ?? true
-        autoSaveToPhotosApp = try c.decodeIfPresent(Bool.self, forKey: .autoSaveToPhotosApp) ?? true
         removeLocalCopyAfterPhotosImport = try c.decodeIfPresent(Bool.self, forKey: .removeLocalCopyAfterPhotosImport) ?? false
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         smbConfig = try c.decodeIfPresent(SMBConnectionConfig.self, forKey: .smbConfig)
@@ -212,6 +257,26 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
         lastSyncDate = try c.decodeIfPresent(Date.self, forKey: .lastSyncDate)
         lastSyncSummary = try c.decodeIfPresent(String.self, forKey: .lastSyncSummary)
         lastSyncSucceeded = try c.decodeIfPresent(Bool.self, forKey: .lastSyncSucceeded)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encode(provider, forKey: .provider)
+        try c.encode(localFolderName, forKey: .localFolderName)
+        try c.encode(privacyMode, forKey: .privacyMode)
+        try c.encode(direction, forKey: .direction)
+        try c.encode(conflictPolicy, forKey: .conflictPolicy)
+        try c.encode(propagateDeletes, forKey: .propagateDeletes)
+        try c.encode(ignoreSystemJunk, forKey: .ignoreSystemJunk)
+        try c.encode(removeLocalCopyAfterPhotosImport, forKey: .removeLocalCopyAfterPhotosImport)
+        try c.encode(isEnabled, forKey: .isEnabled)
+        try c.encodeIfPresent(smbConfig, forKey: .smbConfig)
+        try c.encodeIfPresent(driveConfig, forKey: .driveConfig)
+        try c.encodeIfPresent(lastSyncDate, forKey: .lastSyncDate)
+        try c.encodeIfPresent(lastSyncSummary, forKey: .lastSyncSummary)
+        try c.encodeIfPresent(lastSyncSucceeded, forKey: .lastSyncSucceeded)
     }
 
     var remoteDescription: String {
@@ -225,8 +290,27 @@ struct SyncPair: Identifiable, Codable, Equatable, Sendable {
     }
 
     var localFolderURL: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return docs.appendingPathComponent(SyncPair.sanitizeFolderName(localFolderName), isDirectory: true)
+        let sanitized = SyncPair.sanitizeFolderName(localFolderName)
+        switch privacyMode {
+        case .privateVault:
+            return VaultStorageConfig.privateVaultFoldersRootURL()
+                .appendingPathComponent(sanitized, isDirectory: true)
+        case .applePhotosPublic:
+            return VaultStorageConfig.publicDocumentsRootURL()
+                .appendingPathComponent(sanitized, isDirectory: true)
+        }
+    }
+
+    var alternateStorageFolderURL: URL {
+        let sanitized = SyncPair.sanitizeFolderName(localFolderName)
+        switch privacyMode {
+        case .privateVault:
+            return VaultStorageConfig.publicDocumentsRootURL()
+                .appendingPathComponent(sanitized, isDirectory: true)
+        case .applePhotosPublic:
+            return VaultStorageConfig.privateVaultFoldersRootURL()
+                .appendingPathComponent(sanitized, isDirectory: true)
+        }
     }
 
     static func sanitizeFolderName(_ raw: String) -> String {

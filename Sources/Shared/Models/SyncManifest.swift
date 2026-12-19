@@ -40,14 +40,7 @@ struct SyncManifest: Codable, Sendable {
     }
 
     private static func manifestsDirectoryURL() throws -> URL {
-        let appSupport = try FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
-        let dir = appSupport
-            .appendingPathComponent("iPadSync", isDirectory: true)
+        let dir = try VaultStorageConfig.appSupportMetadataDirectoryURL()
             .appendingPathComponent("Manifests", isDirectory: true)
         if !FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

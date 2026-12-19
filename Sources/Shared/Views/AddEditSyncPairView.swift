@@ -11,11 +11,11 @@ struct AddEditSyncPairView: View {
     @State private var title: String = ""
     @State private var provider: SyncProviderType = .smb
     @State private var localFolderName: String = ""
+    @State private var privacyMode: SyncPrivacyMode = .privateVault
     @State private var direction: SyncDirectionMode = .twoWay
     @State private var conflictPolicy: ConflictResolutionPolicy = .newestWins
     @State private var propagateDeletes: Bool = true
     @State private var ignoreSystemJunk: Bool = true
-    @State private var autoSaveToPhotosApp: Bool = true
     @State private var removeLocalCopyAfterPhotosImport: Bool = false
     @State private var isEnabled: Bool = true
 
@@ -78,22 +78,26 @@ struct AddEditSyncPairView: View {
                 }
 
                 Section(
-                    header: Text("Thư mục lưu trên iPad"),
-                    footer: Text("Thư mục này hiển thị trực tiếp trong ứng dụng Tệp -> Trên iPad của tôi -> iPadSync.")
+                    header: Text("Chế độ Riêng tư & Nơi hiển thị"),
+                    footer: Text(
+                        privacyMode == .privateVault
+                        ? "Chế độ Riêng tư: Ảnh & video đồng bộ về sẽ ẨN HOÀN TOÀN khỏi ứng dụng 'Ảnh' và 'Tệp' của iPad — chỉ hiển thị bên trong ứng dụng này sau khi mở khoá Passcode."
+                        : "Chế độ Công khai: Ảnh & video đồng bộ về sẽ được đưa thẳng vào ứng dụng 'Ảnh' mặc định của Apple (tự tạo Album theo tên thư mục con) và hiện trong ứng dụng 'Tệp'."
+                    )
                 ) {
-                    TextField("Tên thư mục cục bộ (ví dụ: SMB_Work)", text: $localFolderName)
+                    Picker("Mức riêng tư", selection: $privacyMode) {
+                        ForEach(SyncPrivacyMode.allCases) { mode in
+                            Text(mode.shortBadge).tag(mode)
+                        }
+                    }
+                    .pickerStyle(SegmentedPickerStyle())
+
+                    TextField("Tên thư mục / Album trên iPad (ví dụ: Album_Rieng)", text: $localFolderName)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
-                }
 
-                Section(
-                    header: Text("Ứng dụng Ảnh (Photos) trên iPad"),
-                    footer: Text("Khi bật, mọi tệp ảnh (JPG, PNG, HEIC, WebP...) và video (MP4, MOV) đồng bộ xuống sẽ tự động xuất hiện trong ứng dụng Ảnh mặc định của iPad và tự chia vào Album mang tên thư mục con.")
-                ) {
-                    Toggle("Tự động đưa ảnh & video vào ứng dụng Ảnh", isOn: $autoSaveToPhotosApp)
-
-                    if autoSaveToPhotosApp {
-                        Toggle("Xoá bản trùng trong Tệp sau khi lưu vào Ảnh (tiết kiệm x2 bộ nhớ)", isOn: $removeLocalCopyAfterPhotosImport)
+                    if privacyMode == .applePhotosPublic {
+                        Toggle("Xoá bản trùng trong Tệp sau khi lưu vào Ảnh Apple (tiết kiệm x2 bộ nhớ)", isOn: $removeLocalCopyAfterPhotosImport)
                     }
                 }
 
@@ -318,11 +322,11 @@ struct AddEditSyncPairView: View {
         title = p.title
         provider = p.provider
         localFolderName = p.localFolderName
+        privacyMode = p.privacyMode
         direction = p.direction
         conflictPolicy = p.conflictPolicy
         propagateDeletes = p.propagateDeletes
         ignoreSystemJunk = p.ignoreSystemJunk
-        autoSaveToPhotosApp = p.autoSaveToPhotosApp
         removeLocalCopyAfterPhotosImport = p.removeLocalCopyAfterPhotosImport
         isEnabled = p.isEnabled
 
@@ -398,12 +402,12 @@ struct AddEditSyncPairView: View {
             title: finalTitle,
             provider: provider,
             localFolderName: finalLocal,
+            privacyMode: privacyMode,
             direction: direction,
             conflictPolicy: conflictPolicy,
             propagateDeletes: propagateDeletes,
             ignoreSystemJunk: ignoreSystemJunk,
-            autoSaveToPhotosApp: autoSaveToPhotosApp,
-            removeLocalCopyAfterPhotosImport: autoSaveToPhotosApp ? removeLocalCopyAfterPhotosImport : false,
+            removeLocalCopyAfterPhotosImport: privacyMode == .applePhotosPublic ? removeLocalCopyAfterPhotosImport : false,
             isEnabled: isEnabled,
             smbConfig: provider == .smb ? currentSMBConfig : nil,
             driveConfig: provider == .googleDrive ? GoogleDriveFolderConfig(folderId: driveFolderId, folderName: driveFolderName) : nil,

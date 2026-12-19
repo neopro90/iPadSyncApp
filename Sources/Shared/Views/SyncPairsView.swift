@@ -4,6 +4,8 @@ struct SyncPairsView: View {
     @EnvironmentObject private var syncStore: SyncStore
     @EnvironmentObject private var quotaManager: StorageQuotaManager
 
+    var onClose: (() -> Void)? = nil
+
     @State private var showAddSheet: Bool = false
     @State private var editingPair: SyncPair? = nil
     @State private var pairPendingDelete: SyncPair? = nil
@@ -18,7 +20,7 @@ struct SyncPairsView: View {
                     activeSyncSection
                 }
 
-                Section(header: Text("Danh sách thư mục đồng bộ (\(syncStore.syncPairs.count))")) {
+                Section(header: Text("Danh sách nguồn đồng bộ (\(syncStore.syncPairs.count))")) {
                     if syncStore.syncPairs.isEmpty {
                         VStack(alignment: .center, spacing: 12) {
                             Image(systemName: "arrow.triangle.2.circlepath.icloud")
@@ -26,7 +28,7 @@ struct SyncPairsView: View {
                                 .foregroundColor(.accentColor)
                             Text("Chưa có thư mục đồng bộ nào")
                                 .font(.headline)
-                            Text("Thêm thư mục từ máy chủ SMB (Windows/NAS/Router) hoặc Google Drive để đồng bộ 2 chiều trực tiếp về bộ nhớ Trên iPad của tôi.")
+                            Text("Thêm thư mục từ máy chủ SMB (Windows/NAS/Router R3P) hoặc Google Drive. Mỗi thư mục có thể chọn chế độ Riêng tư (ẩn hoàn toàn khỏi Ảnh & Tệp của Apple) hoặc Công khai (đưa thẳng vào Ảnh của Apple).")
                                 .font(.subheadline)
                                 .foregroundColor(.secondary)
                                 .multilineTextAlignment(.center)
@@ -48,8 +50,17 @@ struct SyncPairsView: View {
                 }
             }
             .listStyle(InsetGroupedListStyle())
-            .navigationTitle("iPadSync • SMB & Drive")
+            .navigationTitle("Nguồn Đồng bộ SMB & Drive")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if let onClose = onClose {
+                        Button("Đóng") {
+                            onClose()
+                        }
+                    }
+                }
+
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     Button {
                         syncStore.syncAllEnabled()
@@ -80,13 +91,13 @@ struct SyncPairsView: View {
                 isPresented: $showDeleteDialog,
                 titleVisibility: .visible
             ) {
-                Button("Chỉ xoá cấu hình (giữ lại file trên iPad)") {
+                Button("Chỉ xoá cấu hình (giữ lại ảnh đã tải)") {
                     if let p = pairPendingDelete {
                         syncStore.deletePair(p, removeLocalFiles: false)
                     }
                     pairPendingDelete = nil
                 }
-                Button("Xoá cả cấu hình và thư mục đã tải trên iPad", role: .destructive) {
+                Button("Xoá cả cấu hình và toàn bộ ảnh đã tải", role: .destructive) {
                     if let p = pairPendingDelete {
                         syncStore.deletePair(p, removeLocalFiles: true)
                     }
@@ -110,7 +121,7 @@ struct SyncPairsView: View {
                     )
                     .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text("iPadSync: \(StorageQuotaManager.formatBytes(quotaManager.appSyncedBytes))")
+                    Text("Đã lưu: \(StorageQuotaManager.formatBytes(quotaManager.appSyncedBytes))")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -166,10 +177,22 @@ struct SyncPairsView: View {
                     .foregroundColor(pair.provider == .smb ? .orange : .blue)
                     .frame(width: 28)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
                         Text(pair.title)
                             .font(.headline)
+
+                        HStack(spacing: 3) {
+                            Image(systemName: pair.privacyMode.systemIcon)
+                            Text(pair.privacyMode.shortBadge)
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background((pair.privacyMode == .privateVault ? Color.purple : Color.blue).opacity(0.15))
+                        .foregroundColor(pair.privacyMode == .privateVault ? .purple : .blue)
+                        .cornerRadius(6)
+
                         if !pair.isEnabled {
                             Text("Tạm tắt")
                                 .font(.caption2)
@@ -185,17 +208,9 @@ struct SyncPairsView: View {
                         .foregroundColor(.secondary)
                         .lineLimit(1)
 
-                    HStack(spacing: 6) {
-                        Image(systemName: "folder.fill")
-                            .font(.caption2)
-                            .foregroundColor(.accentColor)
-                        Text("Trên iPad của tôi / iPadSync / \(pair.localFolderName)")
-                            .font(.caption)
-                            .foregroundColor(.primary)
-                        Text("• \(pair.direction.displayName)")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
+                    Text("Album: \(pair.localFolderName) • \(pair.direction.displayName)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
 
                 Spacer()
@@ -226,24 +241,26 @@ struct SyncPairsView: View {
                 }
             }
 
-            HStack(spacing: 14) {
+            HStack(spacing: 16) {
                 Button {
                     editingPair = pair
                 } label: {
-                    Label("Cấu hình", systemImage: "slider.horizontal.3")
+                    Label("Sửa / Đổi Riêng tư", systemImage: "slider.horizontal.3")
                         .font(.caption)
                 }
                 .buttonStyle(.borderless)
                 .disabled(syncStore.isSyncing)
 
-                Button {
-                    syncStore.importExistingLocalFilesToPhotos(pair)
-                } label: {
-                    Label("Đưa vào Ảnh", systemImage: "photo.on.rectangle.angled")
-                        .font(.caption)
+                if pair.privacyMode == .applePhotosPublic {
+                    Button {
+                        syncStore.importExistingLocalFilesToPhotos(pair)
+                    } label: {
+                        Label("Đưa vào Ảnh Apple", systemImage: "photo.on.rectangle.angled")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(syncStore.isSyncing)
                 }
-                .buttonStyle(.borderless)
-                .disabled(syncStore.isSyncing)
 
                 Spacer()
 

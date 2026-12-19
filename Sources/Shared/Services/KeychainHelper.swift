@@ -2,7 +2,9 @@ import Foundation
 import Security
 
 enum KeychainHelper {
-    private static let serviceName = "com.r3p.ipadsync.credentials"
+    private static var serviceName: String {
+        (Bundle.main.bundleIdentifier ?? "com.r3p.ipadsync") + ".credentials"
+    }
     private static let lock = NSLock()
 
     static func saveString(_ value: String, forKey key: String) {
@@ -75,17 +77,8 @@ enum KeychainHelper {
     // MARK: - Sideload Fallback Store (protected in Application Support)
 
     private static func fallbackFileURL() -> URL? {
-        guard let appSupport = try? FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        ) else {
+        guard let dir = try? VaultStorageConfig.appSupportMetadataDirectoryURL() else {
             return nil
-        }
-        let dir = appSupport.appendingPathComponent("iPadSync", isDirectory: true)
-        if !FileManager.default.fileExists(atPath: dir.path) {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         return dir.appendingPathComponent(".credentials_store.json")
     }

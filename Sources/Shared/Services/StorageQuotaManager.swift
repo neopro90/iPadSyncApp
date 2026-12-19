@@ -58,8 +58,10 @@ final class StorageQuotaManager: ObservableObject {
             availableBytes = (fsAttrs[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
         }
 
+        let pubRoot = VaultStorageConfig.publicDocumentsRootURL()
+        let privRoot = VaultStorageConfig.privateVaultFoldersRootURL()
         Task.detached(priority: .utility) {
-            let syncedSize = Self.calculateDirectorySize(at: docsURL)
+            let syncedSize = Self.calculateDirectorySize(at: pubRoot) + Self.calculateDirectorySize(at: privRoot)
             await MainActor.run {
                 self.appSyncedBytes = syncedSize
             }

@@ -28,15 +28,23 @@
 	<true/>
 	<key>UISupportsDocumentBrowser</key>
 	<false/>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Sử dụng Face ID / Touch ID để mở khoá nhanh kho ảnh riêng tư iPadSync.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Cho phép iPadSync kết nối tới máy chủ SMB trong mạng Wi-Fi nội bộ để đồng bộ thư mục hai chiều.</string>
+	<string>Cho phép iPadSync kết nối tới máy chủ SMB trong mạng Wi-Fi nội bộ để đồng bộ ảnh, video và thư mục hai chiều.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Cho phép iPadSync tự động tạo Album và lưu ảnh, video đã đồng bộ trực tiếp vào ứng dụng Ảnh (Photos) trên iPad.</string>
+	<string>Cho phép iPadSync tự động tạo Album và lưu các thư mục ảnh/video chế độ Công khai vào ứng dụng Ảnh (Photos) của iPad.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Cho phép iPadSync lưu ảnh và video đã đồng bộ vào ứng dụng Ảnh (Photos) trên iPad.</string>
+	<string>Cho phép iPadSync lưu ảnh và video vào ứng dụng Ảnh (Photos) trên iPad.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_smb._tcp</string>
+	</array>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>sidestore</string>
+		<string>altstore</string>
+		<string>apple-magnifier</string>
 	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>

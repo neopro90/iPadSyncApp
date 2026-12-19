@@ -1,6 +1,10 @@
 import Foundation
 import UIKit
 
+extension Notification.Name {
+    static let iPadSyncDidFinishRun = Notification.Name("iPadSyncDidFinishRun")
+}
+
 struct LocalFileEntry: Sendable {
     let name: String
     let relativePath: String
@@ -34,8 +38,9 @@ final class SyncStore: ObservableObject {
 
     private init() {
         self.autoSyncOnLaunch = UserDefaults.standard.bool(forKey: Self.autoSyncKey)
-        Self.ensureDocumentsVisibleInFilesApp()
+        Self.ensureStorageDirectoriesReady()
         loadPairs()
+        migratePairFoldersIfNeeded()
         loadLogs()
     }
 
@@ -47,32 +52,49 @@ final class SyncStore: ObservableObject {
     // MARK: - Persistence
 
     private static func appSupportDir() throws -> URL {
-        let base = try FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
-        let dir = base.appendingPathComponent("iPadSync", isDirectory: true)
-        if !FileManager.default.fileExists(atPath: dir.path) {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        return dir
+        try VaultStorageConfig.appSupportMetadataDirectoryURL()
     }
 
-    static func ensureDocumentsVisibleInFilesApp() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        if !FileManager.default.fileExists(atPath: docs.path) {
-            try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+    static func ensureStorageDirectoriesReady() {
+        _ = VaultStorageConfig.publicDocumentsRootURL()
+        _ = VaultStorageConfig.privateVaultFoldersRootURL()
+        // Remove legacy v1.0 helper txt if no public folders exist to keep Files clean
+        let legacyTxt = VaultStorageConfig.publicDocumentsRootURL().appendingPathComponent("HUONG_DAN_IPADSYNC.txt")
+        if FileManager.default.fileExists(atPath: legacyTxt.path) {
+            try? FileManager.default.removeItem(at: legacyTxt)
         }
-        let readmeURL = docs.appendingPathComponent("HUONG_DAN_IPADSYNC.txt")
-        if !FileManager.default.fileExists(atPath: readmeURL.path) {
-            let text = """
-            Thư mục lưu trữ cục bộ của ứng dụng iPadSync (Trên iPad của tôi -> iPadSync).
-            - Mỗi cấu hình đồng bộ SMB hoặc Google Drive sẽ tạo một thư mục con riêng tại đây.
-            - Khi bật chế độ Đồng bộ 2 chiều, mọi file bạn chỉnh sửa, thêm mới hoặc xoá trong thư mục con đều sẽ được đồng bộ hai chiều với máy chủ SMB / Google Drive.
-            """
-            try? text.data(using: .utf8)?.write(to: readmeURL, options: .atomic)
+    }
+
+    private func migratePairFoldersIfNeeded() {
+        for pair in syncPairs {
+            Self.migrateFolderIfNeeded(for: pair)
+        }
+    }
+
+    private static func migrateFolderIfNeeded(for pair: SyncPair) {
+        let targetDir = pair.localFolderURL
+        let altDir = pair.alternateStorageFolderURL
+        let fm = FileManager.default
+
+        if fm.fileExists(atPath: altDir.path) {
+            if !fm.fileExists(atPath: targetDir.path) {
+                try? fm.moveItem(at: altDir, to: targetDir)
+            } else {
+                // Merge contents from altDir into targetDir
+                if let children = try? fm.contentsOfDirectory(atPath: altDir.path) {
+                    for child in children {
+                        let src = altDir.appendingPathComponent(child)
+                        let dst = targetDir.appendingPathComponent(child)
+                        if !fm.fileExists(atPath: dst.path) {
+                            try? fm.moveItem(at: src, to: dst)
+                        }
+                    }
+                }
+                try? fm.removeItem(at: altDir)
+            }
+        }
+        if !fm.fileExists(atPath: targetDir.path) {
+            try? fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
         }
     }
 
@@ -131,10 +153,7 @@ final class SyncStore: ObservableObject {
         if let smbPassword = smbPassword, pair.provider == .smb {
             SMBClientService.savePassword(smbPassword, for: pair.id)
         }
-        let localDir = pair.localFolderURL
-        if !FileManager.default.fileExists(atPath: localDir.path) {
-            try? FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
-        }
+        Self.migrateFolderIfNeeded(for: pair)
 
         if let idx = syncPairs.firstIndex(where: { $0.id == pair.id }) {
             syncPairs[idx] = pair
@@ -142,17 +161,24 @@ final class SyncStore: ObservableObject {
             syncPairs.append(pair)
         }
         savePairs()
+        NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
     }
 
     func deletePair(_ pair: SyncPair, removeLocalFiles: Bool = false) {
         syncPairs.removeAll { $0.id == pair.id }
         SMBClientService.deletePassword(for: pair.id)
         SyncManifest.delete(for: pair.id)
-        if removeLocalFiles && FileManager.default.fileExists(atPath: pair.localFolderURL.path) {
-            try? FileManager.default.removeItem(at: pair.localFolderURL)
+        if removeLocalFiles {
+            if FileManager.default.fileExists(atPath: pair.localFolderURL.path) {
+                try? FileManager.default.removeItem(at: pair.localFolderURL)
+            }
+            if FileManager.default.fileExists(atPath: pair.alternateStorageFolderURL.path) {
+                try? FileManager.default.removeItem(at: pair.alternateStorageFolderURL)
+            }
         }
         savePairs()
         StorageQuotaManager.shared.refresh()
+        NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
     }
 
     // MARK: - Sync Execution
@@ -174,6 +200,7 @@ final class SyncStore: ObservableObject {
         runSyncQueue(pairs: [pair])
     }
 
+    #if !PRIVATE_VAULT_APP
     func importExistingLocalFilesToPhotos(_ pair: SyncPair) {
         guard !isSyncing else { return }
         isSyncing = true
@@ -186,6 +213,7 @@ final class SyncStore: ObservableObject {
                 self.activePairId = nil
                 self.activeTask = nil
                 StorageQuotaManager.shared.refresh()
+                NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
             }
 
             self.activePairId = pair.id
@@ -315,6 +343,7 @@ final class SyncStore: ObservableObject {
             self.statusMessage = summary
         }
     }
+    #endif
 
     private func runSyncQueue(pairs: [SyncPair]) {
         isSyncing = true
@@ -328,6 +357,7 @@ final class SyncStore: ObservableObject {
                 self.activePairId = nil
                 self.activeTask = nil
                 StorageQuotaManager.shared.refresh()
+                NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
             }
 
             for pair in pairs {
@@ -493,11 +523,13 @@ final class SyncStore: ObservableObject {
                         photoAssetId: prevAssetId,
                         offloadedToPhotos: false
                     )
+                    #if !PRIVATE_VAULT_APP
                     if pair.autoSaveToPhotosApp,
                        PhotoLibraryImporter.isSupportedMedia(pathOrName: loc.name),
                        !PhotoLibraryImporter.assetExists(localIdentifier: prevAssetId) {
                         plan.append(.importExistingToPhotos(loc, rem))
                     }
+                    #endif
                     continue
                 }
 
@@ -680,6 +712,7 @@ final class SyncStore: ObservableObject {
                     var importedAssetId: String? = manifest.entries[rem.relativePath]?.photoAssetId
                     var wasOffloaded = false
 
+                    #if !PRIVATE_VAULT_APP
                     if pair.autoSaveToPhotosApp && PhotoLibraryImporter.isSupportedMedia(pathOrName: destURL.lastPathComponent) {
                         let albumName = PhotoLibraryImporter.albumTitle(for: rem.relativePath, fallbackPairTitle: pair.title)
                         do {
@@ -707,6 +740,7 @@ final class SyncStore: ObservableObject {
                             )
                         }
                     }
+                    #endif
 
                     manifest.entries[rem.relativePath] = ManifestEntry(
                         relativePath: rem.relativePath,
@@ -738,6 +772,7 @@ final class SyncStore: ObservableObject {
                 }
 
             case .importExistingToPhotos(let loc, let rem):
+                #if !PRIVATE_VAULT_APP
                 self.statusMessage = "Đang đưa vào Ảnh: \(loc.name)"
                 let albumName = PhotoLibraryImporter.albumTitle(for: loc.relativePath, fallbackPairTitle: pair.title)
                 do {
@@ -775,6 +810,7 @@ final class SyncStore: ObservableObject {
                         )
                     )
                 }
+                #endif
 
             case .upload(let loc, let existingRemote):
                 self.statusMessage = "Đang đẩy lên: \(loc.name)"
