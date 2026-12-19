@@ -31,15 +31,6 @@ struct MediaThumbnailCellView: View {
                 // Bottom overlay for Favorite heart & Video duration
                 VStack {
                     HStack {
-                        if item.isPrivateVault {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(4)
-                                .background(Color.black.opacity(0.45))
-                                .clipShape(Circle())
-                                .padding(5)
-                        }
                         Spacer()
                         if isSelectionMode {
                             ZStack {
