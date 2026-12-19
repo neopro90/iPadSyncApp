@@ -27,8 +27,8 @@ targets:
       base:
         PRODUCT_NAME: iPadSync
         PRODUCT_BUNDLE_IDENTIFIER: com.r3p.ipadsync
-        MARKETING_VERSION: "2.2.0"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "2.3.0"
+        CURRENT_PROJECT_VERSION: "7"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: Sources/PublicApp/Info.plist

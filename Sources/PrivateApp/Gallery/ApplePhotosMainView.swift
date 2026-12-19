@@ -57,11 +57,11 @@ struct ApplePhotosMainView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Custom iPadOS Frosted-Glass Bottom Tab Bar with Instant 3-Tap Emergency Panic Wipe
+            // Custom iPadOS Frosted-Glass Bottom Tab Bar with Configurable Multi-Tap Emergency Trigger
             Divider()
             HStack(spacing: 0) {
                 bottomTabButton(
-                    title: "Thư viện Công khai",
+                    title: "Thư viện",
                     systemIcon: "photo.on.rectangle",
                     isSelected: activeVaultTab == .publicTab,
                     activeColor: .accentColor
@@ -70,7 +70,7 @@ struct ApplePhotosMainView: View {
                 }
 
                 bottomTabButton(
-                    title: "Thư viện Riêng tư",
+                    title: "Riêng tư",
                     systemIcon: "lock.shield.fill",
                     isSelected: activeVaultTab == .privateTab,
                     activeColor: .purple
@@ -119,7 +119,8 @@ struct ApplePhotosMainView: View {
 
     private func handleTabPress(target: GalleryVaultTab) {
         let now = Date()
-        let windowSeconds: TimeInterval = 0.85
+        let windowSeconds: TimeInterval = 1.15
+        let requiredTaps = min(5, max(2, lockManager.tabEmergencyTapLimit))
 
         switch target {
         case .publicTab:
@@ -133,9 +134,9 @@ struct ApplePhotosMainView: View {
             publicTabTapTimes = publicTabTapTimes.filter { now.timeIntervalSince($0) <= windowSeconds }
             publicTabTapTimes.append(now)
 
-            if publicTabTapTimes.count >= 3 {
+            if publicTabTapTimes.count >= requiredTaps {
                 publicTabTapTimes.removeAll()
-                syncStore.emergencyPanicWipe(for: .publicFolder)
+                syncStore.executeTabEmergencyTrigger(for: .publicFolder)
             }
 
         case .privateTab:
@@ -146,9 +147,9 @@ struct ApplePhotosMainView: View {
             privateTabTapTimes = privateTabTapTimes.filter { now.timeIntervalSince($0) <= windowSeconds }
             privateTabTapTimes.append(now)
 
-            if privateTabTapTimes.count >= 3 {
+            if privateTabTapTimes.count >= requiredTaps {
                 privateTabTapTimes.removeAll()
-                syncStore.emergencyPanicWipe(for: .privateVault)
+                syncStore.executeTabEmergencyTrigger(for: .privateVault)
             }
         }
     }
@@ -171,6 +172,12 @@ struct SingleVaultGalleryPaneView: View {
     @State private var selectedKeys: Set<String> = []
     @State private var viewerPayload: FullScreenViewerPayload? = nil
     @State private var showBatchDeleteConfirm: Bool = false
+
+    // Covert Search-Bar Password Recovery States
+    @State private var matchedCloakedArchives: [MatchedCloakedArchive] = []
+    @State private var showRestorePrompt: Bool = false
+    @State private var isRestoringArchives: Bool = false
+    @State private var searchProbeTask: Task<Void, Never>? = nil
 
     private var paneAllItems: [VaultMediaItem] {
         isPrivateVaultPane ? indexer.privateItems : indexer.publicItems
@@ -204,8 +211,10 @@ struct SingleVaultGalleryPaneView: View {
     }
 
     private var navTitle: String {
-        let prefix = isPrivateVaultPane ? "Riêng tư" : "Công khai"
-        return "\(prefix) • \(primarySection.rawValue)"
+        if isPrivateVaultPane {
+            return "Riêng tư • \(primarySection.rawValue)"
+        }
+        return primarySection.rawValue
     }
 
     var body: some View {
@@ -308,6 +317,28 @@ struct SingleVaultGalleryPaneView: View {
             .navigationTitle(navTitle)
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "Tìm ảnh, video hoặc Album")
+            .onChange(of: searchText) { newQuery in
+                scheduleCovertRecoveryProbe(query: newQuery)
+            }
+            .overlay(
+                Group {
+                    if isRestoringArchives {
+                        ZStack {
+                            Color.black.opacity(0.45).ignoresSafeArea()
+                            VStack(spacing: 12) {
+                                ProgressView()
+                                    .scaleEffect(1.2)
+                                Text("Đang giải mã & khôi phục dữ liệu...")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.white)
+                            }
+                            .padding(24)
+                            .background(Color(white: 0.15))
+                            .cornerRadius(16)
+                        }
+                    }
+                }
+            )
             .toolbar {
                 ToolbarItemGroup(placement: .navigationBarLeading) {
                     Button {
@@ -398,8 +429,51 @@ struct SingleVaultGalleryPaneView: View {
                 }
                 Button("Huỷ", role: .cancel) {}
             }
+            .alert(isPresented: $showRestorePrompt) {
+                let titles = matchedCloakedArchives.map(\.folderTitle).joined(separator: ", ")
+                return Alert(
+                    title: Text("Khôi phục dữ liệu đã ẩn"),
+                    message: Text("Khớp mật khẩu mã hoá của \(matchedCloakedArchives.count) thư mục (\(titles)). Khôi phục các tệp và cấu hình ngay?"),
+                    primaryButton: .default(Text("Khôi phục")) {
+                        let toRestore = matchedCloakedArchives
+                        matchedCloakedArchives = []
+                        searchText = ""
+                        isRestoringArchives = true
+                        Task {
+                            await CloakedArchiveService.shared.restoreArchives(toRestore)
+                            await MainActor.run {
+                                isRestoringArchives = false
+                            }
+                        }
+                    },
+                    secondaryButton: .cancel(Text("Huỷ")) {
+                        matchedCloakedArchives = []
+                        searchText = ""
+                    }
+                )
+            }
         }
         .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    private func scheduleCovertRecoveryProbe(query: String) {
+        searchProbeTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, !isRestoringArchives, !showRestorePrompt else { return }
+        let mode: SyncPrivacyMode = isPrivateVaultPane ? .privateVault : .publicFolder
+
+        searchProbeTask = Task {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            if Task.isCancelled { return }
+            let found = await Task.detached(priority: .utility) {
+                CloakedArchiveService.shared.findMatchingArchives(forPassword: trimmed, inMode: mode)
+            }.value
+            if Task.isCancelled || found.isEmpty { return }
+            await MainActor.run {
+                self.matchedCloakedArchives = found
+                self.showRestorePrompt = true
+            }
+        }
     }
 
     private var emptyStateTitle: String {

@@ -12,7 +12,7 @@ enum PasscodeTier: Sendable {
 final class PasscodeLockManager: ObservableObject {
     static let shared = PasscodeLockManager()
 
-    static let maxAllowedFailedAttempts = 10
+    static let sevenDaysSeconds: TimeInterval = 7 * 24 * 3600
 
     // Tier 2 (App Entry) Keys
     private static let appHashKey = "vault_passcode_sha256_v2"
@@ -26,8 +26,15 @@ final class PasscodeLockManager: ObservableObject {
     private static let privLengthKey = "tier3_private_library_length_v1"
     private static let autoLockPrivOnTabSwitchKey = "tier3_autolock_on_tab_switch_v1"
 
-    // Persisted brute-force counter across app restarts
+    // Emergency Threshold & Action Policy Keys
+    private static let tabTapLimitKey = "emergency_tab_tap_limit_v1"
+    private static let tabActionModeKey = "emergency_tab_action_mode_v1"
+    private static let failPinLimitKey = "emergency_fail_pin_limit_v1"
+    private static let failPinActionModeKey = "emergency_fail_pin_action_mode_v1"
+
+    // Persisted brute-force counter & timestamp across app restarts (auto-resets after 7 days)
     private static let persistedFailedCountKey = "global_failed_pin_attempts_v1"
+    private static let persistedFailedTimestampKey = "global_failed_pin_last_ts_v1"
 
     // Tier 2 State
     @Published private(set) var isPasscodeSet: Bool = false
@@ -57,12 +64,70 @@ final class PasscodeLockManager: ObservableObject {
         }
     }
 
+    /// Number of consecutive taps on a tab to trigger emergency action (2...5, max 5).
+    @Published var tabEmergencyTapLimit: Int {
+        didSet {
+            let clamped = min(5, max(2, tabEmergencyTapLimit))
+            if tabEmergencyTapLimit != clamped {
+                tabEmergencyTapLimit = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: Self.tabTapLimitKey)
+        }
+    }
+
+    /// Action executed when tab tap threshold is reached (Wipe All vs Encrypt & Hide).
+    @Published var tabEmergencyAction: EmergencySecurityAction {
+        didSet {
+            UserDefaults.standard.set(tabEmergencyAction.rawValue, forKey: Self.tabActionModeKey)
+        }
+    }
+
+    /// Number of wrong passcode attempts before triggering emergency action (3...10, max 10).
+    @Published var maxFailedPasscodeLimit: Int {
+        didSet {
+            let clamped = min(10, max(3, maxFailedPasscodeLimit))
+            if maxFailedPasscodeLimit != clamped {
+                maxFailedPasscodeLimit = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: Self.failPinLimitKey)
+        }
+    }
+
+    /// Action executed when failed passcode threshold is reached (Wipe All vs Encrypt & Hide).
+    @Published var failedPasscodeAction: EmergencySecurityAction {
+        didSet {
+            UserDefaults.standard.set(failedPasscodeAction.rawValue, forKey: Self.failPinActionModeKey)
+        }
+    }
+
     private init() {
         let savedBio = UserDefaults.standard.object(forKey: Self.appBiometricsKey) as? Bool
         self.biometricsEnabled = savedBio ?? true
 
         let savedTabLock = UserDefaults.standard.object(forKey: Self.autoLockPrivOnTabSwitchKey) as? Bool
         self.autoLockPrivateOnTabSwitch = savedTabLock ?? true
+
+        let rawTapLim = UserDefaults.standard.integer(forKey: Self.tabTapLimitKey)
+        self.tabEmergencyTapLimit = (2...5).contains(rawTapLim) ? rawTapLim : 3
+
+        if let rawTabAct = UserDefaults.standard.string(forKey: Self.tabActionModeKey),
+           let parsedTabAct = EmergencySecurityAction(rawValue: rawTabAct) {
+            self.tabEmergencyAction = parsedTabAct
+        } else {
+            self.tabEmergencyAction = .wipeAll
+        }
+
+        let rawFailLim = UserDefaults.standard.integer(forKey: Self.failPinLimitKey)
+        self.maxFailedPasscodeLimit = (3...10).contains(rawFailLim) ? rawFailLim : 10
+
+        if let rawFailAct = UserDefaults.standard.string(forKey: Self.failPinActionModeKey),
+           let parsedFailAct = EmergencySecurityAction(rawValue: rawFailAct) {
+            self.failedPasscodeAction = parsedFailAct
+        } else {
+            self.failedPasscodeAction = .wipeAll
+        }
 
         let savedAppLen = UserDefaults.standard.integer(forKey: Self.appLengthKey)
         self.pinLength = (savedAppLen == 6) ? 6 : 4
@@ -86,6 +151,7 @@ final class PasscodeLockManager: ObservableObject {
         self.isLocked = true
         self.isPrivateLibraryUnlocked = false
 
+        refreshSevenDayCounterExpiry()
         setupLifecycleObservers()
     }
 
@@ -128,6 +194,7 @@ final class PasscodeLockManager: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.showPrivacyShield = false
+                self?.refreshSevenDayCounterExpiry()
             }
         }
     }
@@ -175,23 +242,49 @@ final class PasscodeLockManager: ObservableObject {
     private func resetFailedCount() {
         totalFailedAttempts = 0
         KeychainHelper.saveString("0", forKey: Self.persistedFailedCountKey)
+        KeychainHelper.delete(forKey: Self.persistedFailedTimestampKey)
     }
 
-    /// Records a failed Passcode attempt anywhere in the app. On the 10th wrong attempt, executes full factory self-destruct!
+    /// Resets the failed attempt counter if 7 days (604,800 seconds) have elapsed since the last failed attempt.
+    func refreshSevenDayCounterExpiry() {
+        guard totalFailedAttempts > 0 else { return }
+        if let tsStr = KeychainHelper.loadString(forKey: Self.persistedFailedTimestampKey),
+           let lastEpoch = TimeInterval(tsStr) {
+            if Date().timeIntervalSince1970 - lastEpoch >= Self.sevenDaysSeconds {
+                resetFailedCount()
+            }
+        } else {
+            // Initialize timestamp if missing
+            KeychainHelper.saveString("\(Date().timeIntervalSince1970)", forKey: Self.persistedFailedTimestampKey)
+        }
+    }
+
+    /// Records a failed Passcode attempt anywhere in the app. When reaching `maxFailedPasscodeLimit`, executes either Wipe All or Encrypt & Hide!
     @discardableResult
     func recordFailedAttemptAndCheckWipe() -> Bool {
+        refreshSevenDayCounterExpiry()
+
         totalFailedAttempts += 1
         KeychainHelper.saveString("\(totalFailedAttempts)", forKey: Self.persistedFailedCountKey)
+        KeychainHelper.saveString("\(Date().timeIntervalSince1970)", forKey: Self.persistedFailedTimestampKey)
 
-        if totalFailedAttempts >= Self.maxAllowedFailedAttempts {
-            executeFullFactorySelfDestruct()
-            return true
+        if totalFailedAttempts >= maxFailedPasscodeLimit {
+            switch failedPasscodeAction {
+            case .wipeAll:
+                executeFullFactorySelfDestruct()
+                return true
+            case .encryptAndHide:
+                SyncStore.shared.cloakAndHideAllLibraries()
+                resetFailedCount()
+                return false
+            }
         }
         return false
     }
 
     func executeFullFactorySelfDestruct() {
-        // 1. Wipe all local Public & Private files, thumbnails, manifests, and sync configurations
+        // 1. Wipe all local Public & Private files, cloaked archives, thumbnails, manifests, and sync configurations
+        CloakedArchiveService.shared.wipeAllCloakedArchives()
         SyncStore.shared.resetAllDataToFactoryInstall()
         VaultCryptoService.shared.purgeEphemeralDecryptedFiles()
 
@@ -215,6 +308,10 @@ final class PasscodeLockManager: ObservableObject {
         self.totalFailedAttempts = 0
         self.pinLength = 4
         self.privatePinLength = 4
+        self.tabEmergencyTapLimit = 3
+        self.tabEmergencyAction = .wipeAll
+        self.maxFailedPasscodeLimit = 10
+        self.failedPasscodeAction = .wipeAll
         self.biometricsEnabled = true
         self.autoLockPrivateOnTabSwitch = true
         self.isPasscodeSet = false

@@ -162,9 +162,13 @@ final class SyncStore: ObservableObject {
 
     // MARK: - CRUD
 
-    func upsertPair(_ pair: SyncPair, smbPassword: String? = nil) {
+    func upsertPair(_ pair: SyncPair, smbPassword: String? = nil, folderEncryptionPassword: String? = nil) {
         if let smbPassword = smbPassword, pair.provider == .smb {
             SMBClientService.savePassword(smbPassword, for: pair.id)
+        }
+        if let encPwd = folderEncryptionPassword,
+           !encPwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            CloakedArchiveService.shared.setFolderEncryptionPassword(encPwd, for: pair.id)
         }
         Self.migrateFolderIfNeeded(for: pair)
 
@@ -180,6 +184,7 @@ final class SyncStore: ObservableObject {
     func deletePair(_ pair: SyncPair, removeLocalFiles: Bool = false) {
         syncPairs.removeAll { $0.id == pair.id }
         SMBClientService.deletePassword(for: pair.id)
+        CloakedArchiveService.shared.removeFolderEncryptionKey(for: pair.id)
         SyncManifest.delete(for: pair.id)
         if removeLocalFiles {
             if FileManager.default.fileExists(atPath: pair.localFolderURL.path) {
@@ -194,7 +199,68 @@ final class SyncStore: ObservableObject {
         NotificationCenter.default.post(name: .iPadSyncDidFinishRun, object: nil)
     }
 
-    /// Emergency triple-tap panic wipe: Instantly destroys all local files of the target library AND removes all matching sync paths/credentials from Settings without confirmation.
+    /// Executes the user-selected emergency action (Wipe All vs Encrypt & Hide) on repeated taps of a tab.
+    func executeTabEmergencyTrigger(for mode: SyncPrivacyMode) {
+        switch PasscodeLockManager.shared.tabEmergencyAction {
+        case .wipeAll:
+            emergencyPanicWipe(for: mode)
+        case .encryptAndHide:
+            cloakAndHideLibrary(for: mode)
+        }
+    }
+
+    func cloakAndHideAllLibraries() {
+        cloakAndHideLibrary(for: .publicFolder)
+        cloakAndHideLibrary(for: .privateVault)
+    }
+
+    func cloakAndHideLibrary(for mode: SyncPrivacyMode) {
+        if isSyncing {
+            activeTask?.cancel()
+        }
+
+        let matchingPairs = syncPairs.filter { $0.privacyMode == mode }
+        let matchingIds = Set(matchingPairs.map(\.id))
+
+        for pair in matchingPairs {
+            CloakedArchiveService.shared.cloakPairImmediately(pair)
+        }
+
+        syncPairs.removeAll { $0.privacyMode == mode }
+        savePairs()
+
+        syncLogs.removeAll { matchingIds.contains($0.pairId) }
+        saveLogs()
+
+        let fm = FileManager.default
+        switch mode {
+        case .publicFolder:
+            let pubRoot = VaultStorageConfig.publicDocumentsRootURL()
+            if let leftovers = try? fm.contentsOfDirectory(at: pubRoot, includingPropertiesForKeys: nil) {
+                for url in leftovers { try? fm.removeItem(at: url) }
+            }
+            let thumbDir = VaultStorageConfig.thumbnailCacheDirectoryURL()
+            if fm.fileExists(atPath: thumbDir.path) {
+                try? fm.removeItem(at: thumbDir)
+            }
+            _ = VaultStorageConfig.thumbnailCacheDirectoryURL()
+            Task { await VaultThumbnailCache.shared.purgePublicMemoryCache() }
+
+        case .privateVault:
+            let privRoot = VaultStorageConfig.privateVaultFoldersRootURL()
+            if let leftovers = try? fm.contentsOfDirectory(at: privRoot, includingPropertiesForKeys: nil) {
+                for url in leftovers { try? fm.removeItem(at: url) }
+            }
+            VaultCryptoService.shared.purgeEphemeralDecryptedFiles()
+            PasscodeLockManager.shared.lockPrivateLibrary()
+        }
+
+        MediaGalleryIndexer.shared.clearImmediatelyAndReload(mode: mode)
+        StorageQuotaManager.shared.refresh()
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+    }
+
+    /// Emergency panic wipe: Instantly destroys all local files of the target library AND removes all matching sync paths/credentials from Settings without confirmation.
     func emergencyPanicWipe(for mode: SyncPrivacyMode) {
         if isSyncing {
             activeTask?.cancel()
@@ -205,6 +271,7 @@ final class SyncStore: ObservableObject {
 
         for pair in matchingPairs {
             SMBClientService.deletePassword(for: pair.id)
+            CloakedArchiveService.shared.removeFolderEncryptionKey(for: pair.id)
             SyncManifest.delete(for: pair.id)
         }
 

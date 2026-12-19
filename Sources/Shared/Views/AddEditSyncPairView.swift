@@ -22,6 +22,9 @@ struct AddEditSyncPairView: View {
     @State private var removeLocalCopyAfterPhotosImport: Bool = false
     @State private var isEnabled: Bool = true
     @State private var downgradeVerificationPin: String = ""
+    @State private var folderEncryptionPassword: String = ""
+    @State private var showFolderEncryptionPassword: Bool = false
+    @State private var alreadyHasFolderPassword: Bool = false
 
     // SMB fields
     @State private var smbHost: String = ""
@@ -120,6 +123,41 @@ struct AddEditSyncPairView: View {
                     if existingPair?.privacyMode == .privateVault && privacyMode == .publicFolder && lockManager.isPrivatePasscodeSet {
                         SecureField("Nhập Passcode Riêng tư (Tầng 3) để xác nhận chuyển sang Công khai", text: $downgradeVerificationPin)
                             .keyboardType(.numberPad)
+                    }
+                }
+
+                Section(
+                    header: Text("Password mã hoá & khôi phục riêng của thư mục"),
+                    footer: Text("Mật khẩu này dùng để mã hoá thư mục khi kích hoạt chế độ khẩn cấp 'Mã hoá và ẩn'. Khi dữ liệu đã ẩn, gõ đúng mật khẩu này vào ô Tìm kiếm ở tab tương ứng ('Thư viện' hoặc 'Riêng tư') để giải mã và khôi phục lại.")
+                ) {
+                    if alreadyHasFolderPassword {
+                        HStack {
+                            Image(systemName: "key.fill")
+                                .foregroundColor(.green)
+                            Text("Đã đặt Password mã hoá riêng (nhập bên dưới nếu muốn đổi mới)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    HStack {
+                        if showFolderEncryptionPassword {
+                            TextField(alreadyHasFolderPassword ? "Nhập Password mới (để trống nếu giữ nguyên)" : "Đặt Password mã hoá & khôi phục riêng", text: $folderEncryptionPassword)
+                                .autocapitalization(.none)
+                                .disableAutocorrection(true)
+                        } else {
+                            SecureField(alreadyHasFolderPassword ? "Nhập Password mới (để trống nếu giữ nguyên)" : "Đặt Password mã hoá & khôi phục riêng", text: $folderEncryptionPassword)
+                                .autocapitalization(.none)
+                                .disableAutocorrection(true)
+                        }
+
+                        Button {
+                            showFolderEncryptionPassword.toggle()
+                        } label: {
+                            Image(systemName: showFolderEncryptionPassword ? "eye.slash.fill" : "eye.fill")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.borderless)
                     }
                 }
 
@@ -352,6 +390,7 @@ struct AddEditSyncPairView: View {
         ignoreSystemJunk = p.ignoreSystemJunk
         removeLocalCopyAfterPhotosImport = p.removeLocalCopyAfterPhotosImport
         isEnabled = p.isEnabled
+        alreadyHasFolderPassword = CloakedArchiveService.shared.hasConfiguredEncryptionPassword(for: p.id)
 
         if let smb = p.smbConfig {
             smbHost = smb.host
@@ -395,6 +434,13 @@ struct AddEditSyncPairView: View {
     }
 
     private func saveConfiguration() {
+        let trimmedEncPwd = folderEncryptionPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !alreadyHasFolderPassword && trimmedEncPwd.isEmpty {
+            alertMessage = "Vui lòng đặt một Password mã hoá & khôi phục riêng cho thư mục này."
+            showAlert = true
+            return
+        }
+
         if existingPair?.privacyMode == .privateVault && privacyMode == .publicFolder && lockManager.isPrivatePasscodeSet {
             guard lockManager.matchesPrivatePasscode(downgradeVerificationPin) else {
                 alertMessage = "Vui lòng nhập đúng Passcode Thư viện Riêng tư (Tầng 3) để chuyển thư mục mã hoá sang Công khai."
@@ -448,7 +494,11 @@ struct AddEditSyncPairView: View {
             lastSyncSucceeded: existingPair?.lastSyncSucceeded
         )
 
-        syncStore.upsertPair(pair, smbPassword: provider == .smb ? smbPassword : nil)
+        syncStore.upsertPair(
+            pair,
+            smbPassword: provider == .smb ? smbPassword : nil,
+            folderEncryptionPassword: trimmedEncPwd.isEmpty ? nil : trimmedEncPwd
+        )
         presentationMode.wrappedValue.dismiss()
     }
 }

@@ -218,6 +218,16 @@ struct SyncPairsView: View {
                     Text("Album: \(pair.localFolderName) • \(pair.direction.displayName)")
                         .font(.caption)
                         .foregroundColor(.secondary)
+
+                    HStack(spacing: 4) {
+                        let hasKey = CloakedArchiveService.shared.hasConfiguredEncryptionPassword(for: pair.id)
+                        Image(systemName: hasKey ? "key.fill" : "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundColor(hasKey ? .green : .orange)
+                        Text(hasKey ? "Đã có Password mã hoá riêng" : "Chưa đặt Password mã hoá riêng (bấm Sửa để đặt)")
+                            .font(.caption2)
+                            .foregroundColor(hasKey ? .secondary : .orange)
+                    }
                 }
 
                 Spacer()

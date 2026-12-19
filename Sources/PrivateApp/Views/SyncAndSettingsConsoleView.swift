@@ -282,6 +282,35 @@ struct UnifiedSettingsView: View {
                     }
                 }
 
+                Section(
+                    header: Text("Cơ chế Khẩn cấp (Nhấn Tab & Nhập sai Passcode)"),
+                    footer: Text("• Bộ đếm số lần nhập sai Passcode tự động reset về 0 sau 7 ngày.\n• Nếu chọn 'Mã hoá và ẩn', dữ liệu và đường dẫn sẽ biến mất khỏi ứng dụng; gõ đúng Password mã hoá riêng của thư mục vào ô Tìm kiếm ở tab tương ứng ('Thư viện' hoặc 'Riêng tư') để khôi phục.")
+                ) {
+                    Stepper(
+                        "Nhấn liên tiếp vào Tab: \(lockManager.tabEmergencyTapLimit) lần",
+                        value: $lockManager.tabEmergencyTapLimit,
+                        in: 2...5
+                    )
+
+                    Picker("Khi nhấn đủ vào Tab", selection: $lockManager.tabEmergencyAction) {
+                        ForEach(EmergencySecurityAction.allCases) { act in
+                            Text(act.displayName).tag(act)
+                        }
+                    }
+
+                    Stepper(
+                        "Giới hạn sai Passcode: \(lockManager.maxFailedPasscodeLimit) lần",
+                        value: $lockManager.maxFailedPasscodeLimit,
+                        in: 3...10
+                    )
+
+                    Picker("Khi nhập sai quá giới hạn", selection: $lockManager.failedPasscodeAction) {
+                        ForEach(EmergencySecurityAction.allCases) { act in
+                            Text(act.displayName).tag(act)
+                        }
+                    }
+                }
+
                 UpdateCheckSectionView()
 
                 Section(
