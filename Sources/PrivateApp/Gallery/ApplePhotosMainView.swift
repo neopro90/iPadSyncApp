@@ -42,6 +42,7 @@ struct ApplePhotosMainView: View {
     @State private var hasPublicCloakedData: Bool = false
     @State private var hasPrivateCloakedData: Bool = false
     @State private var isRestoringOverlayMessage: String? = nil
+    @State private var headerToastMessage: String? = nil
 
     // Multi-tap emergency trackers on Header "Thư viện" / "Riêng tư"
     @State private var publicTabTapTimes: [Date] = []
@@ -144,6 +145,21 @@ struct ApplePhotosMainView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
+                if let hToast = headerToastMessage {
+                    VStack {
+                        Spacer()
+                        Text(hToast)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Color.black.opacity(0.78))
+                            .cornerRadius(20)
+                            .padding(.bottom, 28)
+                    }
+                    .transition(.opacity)
+                }
+
                 if let busyMsg = isRestoringOverlayMessage {
                     ZStack {
                         Color.black.opacity(0.45).ignoresSafeArea()
@@ -162,15 +178,31 @@ struct ApplePhotosMainView: View {
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                // TOP-LEFT: Settings Gear Button (No padlock icon!)
+                // TOP-LEFT: Settings Gear Button + Quick Sync Button right next to it
                 ToolbarItem(placement: .navigationBarLeading) {
                     if isCurrentTabUnlocked {
-                        Button {
-                            showSyncSettingsModal = true
-                        } label: {
-                            Image(systemName: "gearshape")
-                                .font(.body)
-                                .foregroundColor(.primary)
+                        HStack(spacing: 16) {
+                            Button {
+                                showSyncSettingsModal = true
+                            } label: {
+                                Image(systemName: "gearshape")
+                                    .font(.body)
+                                    .foregroundColor(.primary)
+                            }
+
+                            Button {
+                                triggerQuickSync()
+                            } label: {
+                                if syncStore.isSyncing {
+                                    ProgressView()
+                                        .scaleEffect(0.85)
+                                } else {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                        .font(.body)
+                                        .foregroundColor(.primary)
+                                }
+                            }
+                            .disabled(syncStore.isSyncing)
                         }
                     }
                 }
@@ -294,6 +326,25 @@ struct ApplePhotosMainView: View {
                 self.hasPrivateCloakedData = privExists
             }
         }
+    }
+
+    private func triggerQuickSync() {
+        guard !syncStore.isSyncing else { return }
+        let enabledPairs = syncStore.syncPairs.filter(\.isEnabled)
+        if enabledPairs.isEmpty {
+            let msg = syncStore.syncPairs.isEmpty
+                ? "Chưa có thư mục đồng bộ nào trong Cài đặt"
+                : "Các thư mục đồng bộ hiện đang tạm tắt"
+            headerToastMessage = msg
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+                if headerToastMessage == msg {
+                    headerToastMessage = nil
+                }
+            }
+            return
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        syncStore.syncAllEnabled()
     }
 
     private func attemptInstantSearchPasswordRestore() {
