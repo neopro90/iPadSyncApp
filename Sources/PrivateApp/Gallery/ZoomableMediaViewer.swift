@@ -467,19 +467,8 @@ struct VaultVideoContainerView: View {
     }
 
     private func prepareVideo() {
-        if !mediaItem.isPrivateVault || !VaultCryptoService.shared.isEncryptedFile(at: mediaItem.url) {
-            playableURL = mediaItem.url
-            return
-        }
-        let itemURL = mediaItem.url
-        Task.detached(priority: .userInitiated) {
-            if let decURL = try? VaultCryptoService.shared.decryptToEphemeralTempFile(from: itemURL) {
-                await MainActor.run {
-                    self.tempDecryptedURL = (decURL != itemURL) ? decURL : nil
-                    self.playableURL = decURL
-                }
-            }
-        }
+        // Instant playback for both Public & Private encrypted videos via random-access AVAssetResourceLoaderDelegate
+        playableURL = mediaItem.url
     }
 }
 
@@ -503,7 +492,11 @@ struct FullScreenVideoPlayerRepresentable: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
-        let player = AVPlayer(url: videoURL)
+        let asset = VaultEncryptedVideoResourceLoader.makeAsset(for: videoURL, preciseTiming: false)
+        let playerItem = AVPlayerItem(asset: asset)
+        playerItem.preferredForwardBufferDuration = 5.0
+        let player = AVPlayer(playerItem: playerItem)
+        player.automaticallyWaitsToMinimizeStalling = true
         controller.player = player
         controller.showsPlaybackControls = true
         context.coordinator.currentURL = videoURL
@@ -560,7 +553,11 @@ struct FullScreenVideoPlayerRepresentable: UIViewControllerRepresentable {
             uiViewController.player?.pause()
             uiViewController.view.transform = .identity
             uiViewController.view.alpha = 1.0
-            let newPlayer = AVPlayer(url: videoURL)
+            let asset = VaultEncryptedVideoResourceLoader.makeAsset(for: videoURL, preciseTiming: false)
+            let playerItem = AVPlayerItem(asset: asset)
+            playerItem.preferredForwardBufferDuration = 5.0
+            let newPlayer = AVPlayer(playerItem: playerItem)
+            newPlayer.automaticallyWaitsToMinimizeStalling = true
             uiViewController.player = newPlayer
             context.coordinator.currentURL = videoURL
             bridge.register(player: newPlayer, url: videoURL, for: mediaItem)
@@ -1103,9 +1100,9 @@ struct FullScreenMediaPagerView: View {
 
     private func extractAndSaveVideoFrame(_ prompt: CapturedVideoFramePrompt, alsoExportToApplePhotos: Bool) {
         Task.detached(priority: .userInitiated) {
-            let asset = AVURLAsset(
-                url: prompt.decryptedPlayableURL,
-                options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+            let asset = VaultEncryptedVideoResourceLoader.makeAsset(
+                for: prompt.decryptedPlayableURL,
+                preciseTiming: true
             )
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true

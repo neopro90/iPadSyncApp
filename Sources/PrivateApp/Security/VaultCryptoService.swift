@@ -32,6 +32,11 @@ final class VaultCryptoService: @unchecked Sendable {
     private let keyLock = NSLock()
     private var cachedMasterKey: SymmetricKey? = nil
 
+    // Small 3-chunk RAM cache for random-access video streaming (3 * 4MB = 12MB max)
+    private let streamCacheLock = NSLock()
+    private var streamChunkCache: [String: Data] = [:]
+    private var streamChunkOrder: [String] = []
+
     private init() {
         _ = masterKey()
     }
@@ -369,6 +374,105 @@ final class VaultCryptoService: @unchecked Sendable {
         if FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.removeItem(at: dir)
         }
+        streamCacheLock.lock()
+        streamChunkCache.removeAll()
+        streamChunkOrder.removeAll()
+        streamCacheLock.unlock()
+    }
+
+    // MARK: - In-Memory Data Encrypt / Decrypt (for Encrypted Thumbnail Cache)
+
+    func encryptDataInMemory(_ plaintext: Data) throws -> Data {
+        let sealed = try AES.GCM.seal(plaintext, using: masterKey())
+        guard let combined = sealed.combined else {
+            throw VaultCryptoError.sealFailure
+        }
+        return combined
+    }
+
+    func decryptDataInMemory(_ combined: Data) throws -> Data {
+        let box = try AES.GCM.SealedBox(combined: combined)
+        return try AES.GCM.open(box, using: masterKey())
+    }
+
+    // MARK: - Random-Access Chunked Streaming Decryption (Zero Full-File Temp Copy)
+
+    func readPlaintextRange(from url: URL, offset: Int64, length: Int) throws -> Data {
+        guard offset >= 0, length > 0 else { return Data() }
+        if !isEncryptedFile(at: url) {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            try handle.seek(toOffset: UInt64(offset))
+            return (try handle.read(upToCount: length)) ?? Data()
+        }
+
+        let totalSize = logicalPlaintextSize(of: url)
+        guard offset < totalSize else { return Data() }
+        let clampedLen = Int(min(Int64(length), totalSize - offset))
+        guard clampedLen > 0 else { return Data() }
+
+        let chunkSize = Int64(Self.chunkPlaintextSize)
+        let sealedChunkStride = Int64(4 + 28 + Self.chunkPlaintextSize)
+        let startChunk = Int(offset / chunkSize)
+        let endChunk = Int((offset + Int64(clampedLen) - 1) / chunkSize)
+
+        var output = Data()
+        output.reserveCapacity(clampedLen)
+
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let key = masterKey()
+
+        for chunkIdx in startChunk...endChunk {
+            let cacheKey = "\(url.path)#\(chunkIdx)"
+            var plainChunk: Data?
+
+            streamCacheLock.lock()
+            plainChunk = streamChunkCache[cacheKey]
+            streamCacheLock.unlock()
+
+            if plainChunk == nil {
+                let fileOffset = UInt64(Int64(Self.headerLength) + Int64(chunkIdx) * sealedChunkStride)
+                try handle.seek(toOffset: fileOffset)
+                guard let lenBytes = try handle.read(upToCount: 4), lenBytes.count == 4 else {
+                    throw VaultCryptoError.corruptedChunk
+                }
+                var rawChunkLen: UInt32 = 0
+                _ = withUnsafeMutableBytes(of: &rawChunkLen) { ptr in
+                    lenBytes.copyBytes(to: ptr)
+                }
+                let chunkLen = Int(UInt32(bigEndian: rawChunkLen))
+                guard chunkLen > 28,
+                      let combined = try handle.read(upToCount: chunkLen),
+                      combined.count == chunkLen else {
+                    throw VaultCryptoError.corruptedChunk
+                }
+                let box = try AES.GCM.SealedBox(combined: combined)
+                let decrypted = try AES.GCM.open(box, using: key)
+                plainChunk = decrypted
+
+                streamCacheLock.lock()
+                if streamChunkCache[cacheKey] == nil {
+                    streamChunkCache[cacheKey] = decrypted
+                    streamChunkOrder.append(cacheKey)
+                    if streamChunkOrder.count > 3 {
+                        let oldest = streamChunkOrder.removeFirst()
+                        streamChunkCache.removeValue(forKey: oldest)
+                    }
+                }
+                streamCacheLock.unlock()
+            }
+
+            guard let chunkData = plainChunk else { continue }
+            let chunkStartByte = Int64(chunkIdx) * chunkSize
+            let sliceStart = Int(max(0, offset - chunkStartByte))
+            let sliceEnd = Int(min(Int64(chunkData.count), offset + Int64(clampedLen) - chunkStartByte))
+            if sliceEnd > sliceStart {
+                output.append(chunkData[sliceStart..<sliceEnd])
+            }
+        }
+
+        return output
     }
 
     /// Cryptographic shredding: destroys the cached AES-256 master key and generates a fresh random key after Keychain wipe.

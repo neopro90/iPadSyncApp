@@ -90,9 +90,22 @@ actor VaultThumbnailCache {
             if let mem = privateMemoryCache.object(forKey: cacheKey as NSString) {
                 return mem
             }
+            // Check encrypted disk cache (AES-256-GCM) so Private thumbnails never touch disk in plaintext
+            let encDiskURL = encryptedDiskCacheURL(for: cacheKey)
+            if FileManager.default.fileExists(atPath: encDiskURL.path),
+               let encData = try? Data(contentsOf: encDiskURL),
+               let plainData = try? VaultCryptoService.shared.decryptDataInMemory(encData),
+               let diskImg = UIImage(data: plainData) {
+                privateMemoryCache.setObject(diskImg, forKey: cacheKey as NSString)
+                return diskImg
+            }
             let generated = generatePrivateThumbnailInRAM(item: item, maxPixelSize: maxPixelSize)
             if let img = generated {
                 privateMemoryCache.setObject(img, forKey: cacheKey as NSString)
+                if let jpg = img.jpegData(compressionQuality: 0.78),
+                   let enc = try? VaultCryptoService.shared.encryptDataInMemory(jpg) {
+                    try? enc.write(to: encDiskURL, options: .atomic)
+                }
             }
             return generated
         } else {
@@ -128,24 +141,12 @@ actor VaultThumbnailCache {
             return cached
         }
 
-        let targetURL: URL
-        var tempToClean: URL? = nil
+        let asset: AVURLAsset
         if item.isPrivateVault && VaultCryptoService.shared.isEncryptedFile(at: item.url) {
-            guard let dec = try? VaultCryptoService.shared.decryptToEphemeralTempFile(from: item.url) else {
-                return nil
-            }
-            targetURL = dec
-            tempToClean = (dec != item.url) ? dec : nil
+            asset = VaultEncryptedVideoResourceLoader.makeAsset(for: item.url, preciseTiming: false)
         } else {
-            targetURL = item.url
+            asset = AVURLAsset(url: item.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
         }
-        defer {
-            if let temp = tempToClean {
-                try? FileManager.default.removeItem(at: temp)
-            }
-        }
-
-        let asset = AVURLAsset(url: targetURL)
         let seconds = CMTimeGetSeconds(asset.duration)
         guard seconds.isFinite && seconds > 0 else { return nil }
         let total = Int(round(seconds))
@@ -160,15 +161,11 @@ actor VaultThumbnailCache {
 
     private func generatePrivateThumbnailInRAM(item: VaultMediaItem, maxPixelSize: CGFloat) -> UIImage? {
         if item.isVideo {
-            guard let tempURL = try? VaultCryptoService.shared.decryptToEphemeralTempFile(from: item.url) else {
-                return nil
+            if VaultCryptoService.shared.isEncryptedFile(at: item.url) {
+                let asset = VaultEncryptedVideoResourceLoader.makeAsset(for: item.url, preciseTiming: false)
+                return generateVideoThumbnailFromAsset(asset, storageKey: item.storageKey, maxPixelSize: maxPixelSize)
             }
-            defer {
-                if tempURL != item.url {
-                    try? FileManager.default.removeItem(at: tempURL)
-                }
-            }
-            return generateVideoThumbnail(url: tempURL, maxPixelSize: maxPixelSize)
+            return generateVideoThumbnail(url: item.url, storageKey: item.storageKey, maxPixelSize: maxPixelSize)
         } else {
             guard let plainData = try? VaultCryptoService.shared.decryptFileToMemory(at: item.url) else {
                 return nil
@@ -194,6 +191,12 @@ actor VaultThumbnailCache {
         let digest = SHA256.hash(data: Data(key.utf8))
         let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
         return VaultStorageConfig.thumbnailCacheDirectoryURL().appendingPathComponent("\(hex).jpg")
+    }
+
+    private func encryptedDiskCacheURL(for key: String) -> URL {
+        let digest = SHA256.hash(data: Data(("priv_" + key).utf8))
+        let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        return VaultStorageConfig.thumbnailCacheDirectoryURL().appendingPathComponent("\(hex).enc")
     }
 
     private func generateImageThumbnailFromURL(url: URL, maxPixelSize: CGFloat) -> UIImage? {
@@ -224,11 +227,28 @@ actor VaultThumbnailCache {
         }
     }
 
-    private func generateVideoThumbnail(url: URL, maxPixelSize: CGFloat) -> UIImage? {
-        let asset = AVURLAsset(url: url)
+    private func generateVideoThumbnail(url: URL, storageKey: String? = nil, maxPixelSize: CGFloat) -> UIImage? {
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+        return generateVideoThumbnailFromAsset(asset, storageKey: storageKey, maxPixelSize: maxPixelSize)
+    }
+
+    private func generateVideoThumbnailFromAsset(_ asset: AVURLAsset, storageKey: String? = nil, maxPixelSize: CGFloat) -> UIImage? {
+        if let key = storageKey, durationCache[key] == nil {
+            let seconds = CMTimeGetSeconds(asset.duration)
+            if seconds.isFinite && seconds > 0 {
+                let total = Int(round(seconds))
+                let mins = total / 60
+                let secs = total % 60
+                durationCache[key] = total >= 3600
+                    ? String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, secs)
+                    : String(format: "%02d:%02d", mins, secs)
+            }
+        }
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+        generator.requestedTimeToleranceBefore = .positiveInfinity
+        generator.requestedTimeToleranceAfter = .positiveInfinity
         let time = CMTime(seconds: 0.5, preferredTimescale: 600)
         if let cgImg = try? generator.copyCGImage(at: time, actualTime: nil) {
             return UIImage(cgImage: cgImg)
